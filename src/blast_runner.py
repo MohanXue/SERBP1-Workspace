@@ -17,10 +17,19 @@ from src.queries import QuerySpec
 force_ipv4()
 
 REFSEQ_RELEASE_BASE = "https://ftp.ncbi.nlm.nih.gov/refseq/release"
+DEFAULT_LOCAL_DB = Path("/home/antigravity/blastdb/refseq_eukaryota/refseq_eukaryota")
 PRELIM_EUK_DBSIZE = 50_000_000_000
 PRELIM_EVALUE_MULTIPLIER = 3.0
 MAX_TARGET_SEQS = 500000
 OUTFMT = "6 saccver slen qstart qend sstart send length pident ppos evalue bitscore stitle"
+
+
+def local_db_exists(db_path: Path) -> bool:
+    return (
+        db_path.with_suffix(".pal").exists()
+        or db_path.with_suffix(".pin").exists()
+        or db_path.with_suffix(".00.pin").exists()
+    )
 
 EUKARYOTA_DIVISIONS: list[str] = [
     "mitochondrion",
@@ -509,3 +518,49 @@ class LocalRefSeqBlastRunner:
                 )
 
         return results
+
+    def run_against_local_db(
+        self,
+        queries: dict[str, QuerySpec],
+        local_db: Path,
+        tsv_subdir: str = "tsv",
+        force: bool = False,
+    ) -> tuple[dict[str, list[Path]], int, int]:
+        if not local_db_exists(local_db):
+            raise FileNotFoundError(f"Local BLAST DB not found at {local_db}")
+
+        total_seqs, total_residues = get_blastdb_stats(local_db)
+        tsv_dir = self.cache_dir / tsv_subdir
+        tsv_dir.mkdir(parents=True, exist_ok=True)
+
+        print(
+            f"[LOCAL DB] Using {local_db} ({total_seqs:,} seqs, {total_residues:,} residues)",
+            flush=True,
+        )
+        tsv_by_query: dict[str, list[Path]] = {}
+        for qname, q in queries.items():
+            out_tsv = tsv_dir / f"{qname}__local_all.tsv"
+            if force or not out_tsv.exists():
+                t0 = time.time()
+                tmp_tsv = out_tsv.with_suffix(".tsv.tmp")
+                tmp_tsv.unlink(missing_ok=True)
+                run_local_blastp(
+                    local_db,
+                    q,
+                    total_residues,
+                    tmp_tsv,
+                    num_threads=4,
+                    evalue_override=None,
+                )
+                tmp_tsv.replace(out_tsv)
+                n_hsps = sum(1 for _ in out_tsv.open("r", encoding="utf-8"))
+                print(
+                    f"[LOCAL BLAST] {qname}: {n_hsps} HSPs in {time.time() - t0:.1f}s (exact dbsize={total_residues:,})",
+                    flush=True,
+                )
+            else:
+                n_hsps = sum(1 for _ in out_tsv.open("r", encoding="utf-8"))
+                print(f"[CACHE LOCAL] {qname}: {n_hsps} HSPs from {out_tsv}", flush=True)
+            tsv_by_query[qname] = [out_tsv]
+
+        return tsv_by_query, total_seqs, total_residues

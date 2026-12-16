@@ -50,5 +50,19 @@ python3 run_pipeline.py --target stm1
 python3 run_pipeline.py --target stm1 --blast-only --divisions vertebrate_other --chunks 0
 python3 run_pipeline.py --target stm1 --blast-only --divisions vertebrate_other --chunks 1 2
 python3 run_pipeline.py --target stm1 --export-only
+
+# 4. Build persistent local 8-division Eukaryota BLAST DB (~35-40 GB, auto-detected by run_pipeline.py)
+python3 build_local_db.py --divisions mitochondrion plastid protozoa fungi
+python3 build_local_db.py --divisions plant
+python3 build_local_db.py --divisions vertebrate_mammalian
+python3 build_local_db.py --divisions invertebrate --chunks 0
+python3 build_local_db.py --divisions invertebrate --chunks 1
+python3 build_local_db.py --divisions vertebrate_other --chunks 0
+python3 build_local_db.py --divisions vertebrate_other --chunks 1
+python3 build_local_db.py --divisions vertebrate_other --chunks 2
+python3 build_local_db.py --finalize
 ```
+
+When `/home/antigravity/blastdb/refseq_eukaryota/refseq_eukaryota.pal` exists on disk, `run_pipeline.py` automatically detects and searches it directly in ~3–4 minutes without re-downloading RefSeq divisions (pass `--no-local-db` to force streaming).
+
 

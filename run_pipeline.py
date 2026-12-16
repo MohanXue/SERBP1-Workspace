@@ -6,9 +6,11 @@ import csv
 from pathlib import Path
 
 from src.blast_runner import (
+    DEFAULT_LOCAL_DB,
     EUKARYOTA_DIVISIONS,
     LocalRefSeqBlastRunner,
     compute_exact_eukaryota_dbsize,
+    local_db_exists,
 )
 from src.enrich_and_export import enrich_and_export_all
 from src.net_utils import force_ipv4
@@ -228,6 +230,17 @@ def main() -> None:
         default=None,
         help="Output CSV directory.",
     )
+    parser.add_argument(
+        "--local-db",
+        type=Path,
+        default=None,
+        help=f"Optional persistent local BLAST DB prefix (default auto-detected: {DEFAULT_LOCAL_DB}).",
+    )
+    parser.add_argument(
+        "--no-local-db",
+        action="store_true",
+        help="Disable auto-detection of persistent local BLAST DB and stream RefSeq divisions.",
+    )
     args = parser.parse_args()
 
     cache_dir: Path = args.cache_dir
@@ -253,35 +266,63 @@ def main() -> None:
         verify_outputs(out_files, taxonomy, is_smoke=True, target_cfg=target_cfg)
     else:
         out_dir = args.out_dir or (DEFAULT_REPO_DIR / "results" / target_cfg.results_subdir)
-        if args.export_only:
-            tsv_dir = cache_dir / target_cfg.tsv_subdir
-            tsv_by_query = {
-                qn: [tsv_dir / f"{qn}__{div}.tsv" for div in EUKARYOTA_DIVISIONS]
-                for qn in queries
-            }
-        else:
-            runner = LocalRefSeqBlastRunner(cache_dir)
-            tsv_by_query = runner.run_full_eukaryota(
-                queries,
-                divisions=args.divisions,
-                chunk_indices=set(args.chunks) if args.chunks is not None else None,
-                force=args.force,
-                tsv_subdir=target_cfg.tsv_subdir,
-            )
-            if args.blast_only:
-                print("[BLAST ONLY DONE]", flush=True)
-                return
+        use_local_db: Path | None = None
+        if args.local_db is not None:
+            use_local_db = args.local_db
+        elif (
+            not args.no_local_db
+            and not args.export_only
+            and not args.blast_only
+            and args.divisions is None
+            and args.chunks is None
+            and local_db_exists(DEFAULT_LOCAL_DB)
+        ):
+            use_local_db = DEFAULT_LOCAL_DB
 
-        exact_residues, prelim_dbsize, exact_seqs = compute_exact_eukaryota_dbsize(
-            cache_dir, tsv_subdir=target_cfg.tsv_subdir
-        )
-        evalue_scale = exact_residues / prelim_dbsize
-        print(
-            f"[EUKARYOTA DBSIZE:{target_cfg.target_id}] exact_sequences={exact_seqs:,}, "
-            f"exact_residues={exact_residues:,}, prelim_dbsize={prelim_dbsize:,}, "
-            f"evalue_scale={evalue_scale:.6f}",
-            flush=True,
-        )
+        if use_local_db is not None:
+            runner = LocalRefSeqBlastRunner(cache_dir)
+            tsv_by_query, exact_seqs, exact_residues = runner.run_against_local_db(
+                queries,
+                use_local_db,
+                tsv_subdir=target_cfg.tsv_subdir,
+                force=args.force,
+            )
+            evalue_scale = 1.0
+            print(
+                f"[EUKARYOTA DBSIZE:{target_cfg.target_id}:local] exact_sequences={exact_seqs:,}, "
+                f"exact_residues={exact_residues:,}, evalue_scale=1.000000",
+                flush=True,
+            )
+        else:
+            if args.export_only:
+                tsv_dir = cache_dir / target_cfg.tsv_subdir
+                tsv_by_query = {
+                    qn: [tsv_dir / f"{qn}__{div}.tsv" for div in EUKARYOTA_DIVISIONS]
+                    for qn in queries
+                }
+            else:
+                runner = LocalRefSeqBlastRunner(cache_dir)
+                tsv_by_query = runner.run_full_eukaryota(
+                    queries,
+                    divisions=args.divisions,
+                    chunk_indices=set(args.chunks) if args.chunks is not None else None,
+                    force=args.force,
+                    tsv_subdir=target_cfg.tsv_subdir,
+                )
+                if args.blast_only:
+                    print("[BLAST ONLY DONE]", flush=True)
+                    return
+
+            exact_residues, prelim_dbsize, exact_seqs = compute_exact_eukaryota_dbsize(
+                cache_dir, tsv_subdir=target_cfg.tsv_subdir
+            )
+            evalue_scale = exact_residues / prelim_dbsize
+            print(
+                f"[EUKARYOTA DBSIZE:{target_cfg.target_id}] exact_sequences={exact_seqs:,}, "
+                f"exact_residues={exact_residues:,}, prelim_dbsize={prelim_dbsize:,}, "
+                f"evalue_scale={evalue_scale:.6f}",
+                flush=True,
+            )
         taxonomy = TaxonomyDB(cache_dir)
         out_files = enrich_and_export_all(
             queries,
