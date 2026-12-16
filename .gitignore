@@ -1,0 +1,22 @@
+# Pipeline outputs & result CSVs (uploaded to Google Drive, excluded from Git)
+results/
+*.csv
+
+# Local caches, BLAST raw XML, NCBI taxdump & GenPept caches
+cache/
+*.xml
+*.xml2
+*.json
+*.tar.gz
+*.dmp
+*.gp
+*.log
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+.DS_Store
