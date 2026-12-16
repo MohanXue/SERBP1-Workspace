@@ -14,11 +14,28 @@ from src.blast_runner import (
 )
 from src.enrich_and_export import enrich_and_export_all
 from src.net_utils import force_ipv4
-from src.queries import TargetConfig, get_target_config, prepare_queries
+from src.queries import (
+    QuerySpec,
+    TargetConfig,
+    get_target_config,
+    parse_range_spec,
+    prepare_custom_queries,
+    prepare_queries,
+)
+from src.report import write_parameters_markdown
 from src.taxonomy import TaxonomyDB
 
 DEFAULT_CACHE_DIR = Path("/tmp/serbp1_blast_cache")
 DEFAULT_REPO_DIR = Path(__file__).resolve().parent
+
+
+def _find_acc_rows(rows: list[dict[str, str]], acc: str) -> list[dict[str, str]]:
+    acc_clean = acc.strip()
+    acc_base = acc_clean.split(".")[0]
+    exact = [r for r in rows if r["accession"] == acc_clean]
+    if exact:
+        return exact
+    return [r for r in rows if r["accession"].split(".")[0] == acc_base]
 
 
 def verify_outputs(
@@ -26,19 +43,31 @@ def verify_outputs(
     taxonomy: TaxonomyDB,
     is_smoke: bool,
     target_cfg: TargetConfig,
-) -> bool:
-    expected_keys = ["full_raw", "full_dedup", "seg_raw", "seg_dedup", "phylum_summary"]
+    queries: dict[str, QuerySpec],
+    positive_control: str | None = None,
+) -> tuple[bool, str]:
+    expected_keys = ["full_raw", "full_dedup"]
+    if target_cfg.seg_key is not None:
+        expected_keys.extend(["seg_raw", "seg_dedup"])
+    expected_keys.append("phylum_summary")
+
     for k in expected_keys:
+        if k not in out_files:
+            raise AssertionError(f"Missing expected output key '{k}' in out_files")
         p = out_files[k]
         if not p.exists() or p.stat().st_size == 0:
             raise AssertionError(f"Missing or empty output CSV: {p}")
 
+    full_eval = queries[target_cfg.full_key].evalue
     evalue_limits = {
-        "full_raw": 1e-3,
-        "full_dedup": 1e-3,
-        "seg_raw": 0.5,
-        "seg_dedup": 0.5,
+        "full_raw": full_eval,
+        "full_dedup": full_eval,
     }
+    if target_cfg.seg_key is not None and target_cfg.seg_key in queries:
+        seg_eval = queries[target_cfg.seg_key].evalue
+        evalue_limits["seg_raw"] = seg_eval
+        evalue_limits["seg_dedup"] = seg_eval
+
     forbidden_seq_cols = {"qseq", "sseq", "aligned_seq", "sequence", "alignment"}
 
     loaded: dict[str, list[dict[str, str]]] = {}
@@ -69,6 +98,7 @@ def verify_outputs(
                 raise AssertionError(f"E-value {ev} > {max_eval} in {key}: {r['accession']}")
 
     pos_ctrl_ok = True
+    pos_summary = ""
     if target_cfg.target_id == "serbp1":
         # Check Homo sapiens SERBP1 (26135) & HABP4 (22927) isoform collapse + paralog preservation
         for key in ("full_dedup", "seg_dedup"):
@@ -130,6 +160,28 @@ def verify_outputs(
             if float(self_hit["query_cover_pct"]) < 90.0 or float(self_hit["pct_identity"]) != 100.0:
                 raise AssertionError(f"Unexpected S. cerevisiae STM1 self-hit metrics in {key}: {self_hit}")
 
+    if positive_control:
+        raw_tiers = ["seg_raw", "full_raw"] if "seg_raw" in loaded else ["full_raw"]
+        dedup_tiers = ["seg_dedup", "full_dedup"] if "seg_dedup" in loaded else ["full_dedup"]
+        hits_by_tier = {k: _find_acc_rows(loaded[k], positive_control) for k in raw_tiers + dedup_tiers}
+        pos_ctrl_ok = any(bool(v) for v in hits_by_tier.values())
+        if is_smoke and not pos_ctrl_ok:
+            raise AssertionError(
+                f"Positive control accession {positive_control} missing from smoke-test outputs ({raw_tiers})"
+            )
+        if pos_ctrl_ok:
+            parts = []
+            for k in dedup_tiers:
+                if hits_by_tier[k]:
+                    r = hits_by_tier[k][0]
+                    parts.append(
+                        f"{k}: {r['species_name']} {r['accession']} (qcov={r['query_cover_pct']}%, "
+                        f"pid={r['pct_identity']}%, bit={r['bit_score']}, E={r['evalue']})"
+                    )
+            pos_summary = f"Positive control {positive_control} PASSED (" + "; ".join(parts) + ")"
+        else:
+            pos_summary = f"Positive control {positive_control} NOT FOUND in {raw_tiers}"
+
     mode_lbl = "SMOKE TEST" if is_smoke else "FULL EUKARYOTA"
     print(f"[VERIFY PASSED - {target_cfg.file_prefix} - {mode_lbl}]", flush=True)
     for key in expected_keys:
@@ -138,52 +190,101 @@ def verify_outputs(
     if target_cfg.target_id == "serbp1":
         if pos_ctrl_ok:
             xp_row = next(r for r in loaded["seg_dedup"] if r["accession"] == "XP_004342189.1")
-            print(
-                "[POSITIVE CONTROL FOUND] Acanthamoeba castellanii XP_004342189.1 | "
-                f"gene_id={xp_row['gene_id']} | phylum={xp_row['supergroup']}/{xp_row['phylum']} | "
-                f"query_cover_pct={xp_row['query_cover_pct']}% | pct_identity={xp_row['pct_identity']}% | "
-                f"bit_score={xp_row['bit_score']} | evalue={xp_row['evalue']}",
-                flush=True,
+            pos_summary = (
+                f"Acanthamoeba castellanii XP_004342189.1 FOUND in seg_dedup "
+                f"(gene_id={xp_row['gene_id']}, phylum={xp_row['supergroup']}/{xp_row['phylum']}, "
+                f"query_cover_pct={xp_row['query_cover_pct']}%, pct_identity={xp_row['pct_identity']}%, "
+                f"bit_score={xp_row['bit_score']}, evalue={xp_row['evalue']})"
             )
+            print(f"[POSITIVE CONTROL FOUND] {pos_summary}", flush=True)
         else:
-            print(
-                "[POSITIVE CONTROL MISSING] Acanthamoeba castellanii XP_004342189.1 not found in seg_raw/seg_dedup",
-                flush=True,
-            )
+            pos_summary = "Acanthamoeba castellanii XP_004342189.1 NOT FOUND in seg_raw/seg_dedup"
+            print(f"[POSITIVE CONTROL MISSING] {pos_summary}", flush=True)
     elif target_cfg.target_id == "stm1":
+        parts = []
         for key in ("full_dedup", "seg_dedup"):
             self_hit = next(r for r in loaded[key] if r["accession"] == "NP_013251.1")
-            print(
-                f"[SELF-HIT {key}] {self_hit['species_name']} {self_hit['accession']} "
+            msg = (
+                f"{self_hit['species_name']} {self_hit['accession']} "
                 f"(GeneID:{self_hit['gene_id']}, {self_hit['gene_symbol']}) | "
                 f"qcov={self_hit['query_cover_pct']}% | pid={self_hit['pct_identity']}% | "
-                f"bit={self_hit['bit_score']} | evalue={self_hit['evalue']}",
-                flush=True,
+                f"bit={self_hit['bit_score']} | evalue={self_hit['evalue']}"
             )
+            print(f"[SELF-HIT {key}] {msg}", flush=True)
+            parts.append(f"{key}: qcov={self_hit['query_cover_pct']}%, E={self_hit['evalue']}")
+        if not pos_summary:
+            pos_summary = "Self-hit NP_013251.1 PASSED (" + "; ".join(parts) + ")"
+    elif positive_control:
+        print(f"[POSITIVE CONTROL] {pos_summary}", flush=True)
+    else:
+        pos_summary = f"Standard verification passed ({len(loaded['phylum_summary'])} phyla)"
 
     if not is_smoke:
-        sp_col = f"{target_cfg.seg_summary_prefix}_unique_species"
+        sp_col = f"{target_cfg.seg_summary_prefix}_unique_species" if target_cfg.seg_summary_prefix else None
         print(f"  Phyla ({len(loaded['phylum_summary'])} total) by union_unique_species:", flush=True)
         for r in loaded["phylum_summary"]:
+            seg_part = f" | seg_sp={r[sp_col]:>4s}" if sp_col and sp_col in r else ""
             print(
                 f"    {r['kingdom']:30s} | {r['phylum']:34s} | union_sp={r['union_unique_species']:>4s} "
-                f"| full_sp={r['full_unique_species']:>4s} | seg_sp={r[sp_col]:>4s}",
+                f"| full_sp={r['full_unique_species']:>4s}{seg_part}",
                 flush=True,
             )
 
-    return pos_ctrl_ok
+    return pos_ctrl_ok, pos_summary
 
 
 def main() -> None:
     force_ipv4()
     parser = argparse.ArgumentParser(
-        description="SERBP1 / STM1 Eukaryota RefSeq Protein BLAST Pipeline"
+        description="Two-Tier Eukaryota RefSeq Protein BLAST Pipeline (SERBP1 / STM1 presets or any custom protein)"
     )
     parser.add_argument(
         "--target",
         choices=["serbp1", "stm1"],
         default="serbp1",
-        help="Target query sequence: serbp1 (SERBP1_HUMAN Isoform 2) or stm1 (STM1_YEAST P39015).",
+        help="Preset target query sequence: serbp1 (SERBP1_HUMAN Isoform 2) or stm1 (STM1_YEAST P39015).",
+    )
+    parser.add_argument(
+        "--name",
+        type=str,
+        default=None,
+        help="Custom target name / output file prefix (e.g. MYPROT_human). Overrides --target.",
+    )
+    parser.add_argument(
+        "--fasta",
+        type=Path,
+        default=None,
+        help="Path to single-sequence protein FASTA file for custom --name target.",
+    )
+    parser.add_argument(
+        "--drive-id",
+        type=str,
+        default=None,
+        help="Google Drive file ID containing a protein FASTA for custom --name target.",
+    )
+    parser.add_argument(
+        "--conserved-range",
+        type=str,
+        default=None,
+        help="Optional 1-based inclusive conserved region range START-END (e.g. 70-120). Omit for full-length only.",
+    )
+    parser.add_argument(
+        "--full-evalue",
+        type=float,
+        default=1e-3,
+        help="Final E-value cutoff for full-length BLAST tier (default: 1e-3; custom mode).",
+    )
+    parser.add_argument(
+        "--seg-evalue",
+        type=float,
+        default=0.5,
+        help="Final E-value cutoff for conserved-region BLAST tier (default: 0.5; custom mode).",
+    )
+    parser.add_argument(
+        "--positive-control",
+        type=str,
+        default=None,
+        help="Optional RefSeq protein accession to verify as a positive control (e.g. NP_013251.1).",
     )
     parser.add_argument(
         "--smoke-test",
@@ -228,7 +329,7 @@ def main() -> None:
         "--out-dir",
         type=Path,
         default=None,
-        help="Output CSV directory.",
+        help="Output CSV & Markdown directory.",
     )
     parser.add_argument(
         "--local-db",
@@ -245,14 +346,39 @@ def main() -> None:
 
     cache_dir: Path = args.cache_dir
     cache_dir.mkdir(parents=True, exist_ok=True)
-    target_cfg = get_target_config(args.target)
-    queries = prepare_queries(cache_dir, target=args.target)
+
+    if args.name or args.fasta is not None or args.drive_id is not None:
+        if not args.name:
+            parser.error("--name is required when using --fasta or --drive-id.")
+        if args.fasta is None and args.drive_id is None:
+            parser.error("Provide --fasta or --drive-id when using --name.")
+        if args.fasta is not None and args.drive_id is not None:
+            parser.error("Specify only one of --fasta or --drive-id.")
+        conserved_tuple = parse_range_spec(args.conserved_range) if args.conserved_range else None
+        target_cfg, queries = prepare_custom_queries(
+            cache_dir,
+            name=args.name,
+            fasta_path=args.fasta,
+            drive_file_id=args.drive_id,
+            conserved_range=conserved_tuple,
+            full_evalue=args.full_evalue,
+            seg_evalue=args.seg_evalue,
+        )
+    else:
+        target_cfg = get_target_config(args.target)
+        queries = prepare_queries(cache_dir, target=args.target)
 
     if args.smoke_test:
         taxonomy = TaxonomyDB(cache_dir)
         runner = LocalRefSeqBlastRunner(cache_dir)
-        out_dir = args.out_dir or (cache_dir / f"smoke_results_{args.target}")
-        smoke_tsvs = runner.run_smoke_test(queries, target=args.target, force=args.force)
+        out_dir = args.out_dir or (cache_dir / f"smoke_results_{target_cfg.target_id}")
+        extra_accs = [args.positive_control] if args.positive_control else None
+        smoke_tsvs = runner.run_smoke_test(
+            queries,
+            target=target_cfg.target_id,
+            force=args.force,
+            extra_accs=extra_accs,
+        )
         tsv_by_query = {qn: [p] for qn, p in smoke_tsvs.items()}
         out_files = enrich_and_export_all(
             queries,
@@ -263,7 +389,26 @@ def main() -> None:
             evalue_scale=1.0,
             target_cfg=target_cfg,
         )
-        verify_outputs(out_files, taxonomy, is_smoke=True, target_cfg=target_cfg)
+        _, pos_summary = verify_outputs(
+            out_files,
+            taxonomy,
+            is_smoke=True,
+            target_cfg=target_cfg,
+            queries=queries,
+            positive_control=args.positive_control,
+        )
+        md_path = write_parameters_markdown(
+            out_dir=out_dir,
+            target_cfg=target_cfg,
+            queries=queries,
+            out_files=out_files,
+            used_local_db=False,
+            local_db_path=None,
+            cache_dir=cache_dir,
+            is_smoke=True,
+            positive_control_info=pos_summary,
+        )
+        print(f"  {'parameters_md':15s}: {md_path}", flush=True)
     else:
         out_dir = args.out_dir or (DEFAULT_REPO_DIR / "results" / target_cfg.results_subdir)
         use_local_db: Path | None = None
@@ -333,7 +478,26 @@ def main() -> None:
             evalue_scale=evalue_scale,
             target_cfg=target_cfg,
         )
-        verify_outputs(out_files, taxonomy, is_smoke=False, target_cfg=target_cfg)
+        _, pos_summary = verify_outputs(
+            out_files,
+            taxonomy,
+            is_smoke=False,
+            target_cfg=target_cfg,
+            queries=queries,
+            positive_control=args.positive_control,
+        )
+        md_path = write_parameters_markdown(
+            out_dir=out_dir,
+            target_cfg=target_cfg,
+            queries=queries,
+            out_files=out_files,
+            used_local_db=(use_local_db is not None),
+            local_db_path=use_local_db,
+            cache_dir=cache_dir,
+            is_smoke=False,
+            positive_control_info=pos_summary,
+        )
+        print(f"  {'parameters_md':15s}: {md_path}", flush=True)
 
 
 if __name__ == "__main__":

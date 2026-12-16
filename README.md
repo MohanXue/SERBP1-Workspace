@@ -38,15 +38,20 @@ Each hit table includes `accession`, `gene_id`, `gene_symbol`, `protein_title`, 
 ## Usage
 
 ```bash
-# 1. Fast smoke test (verifies SERBP1+HABP4+Acanthamoeba or yeast STM1 self-hit)
+# 1. Fast smoke test (verifies SERBP1+HABP4+Acanthamoeba or yeast STM1 self-hit, or custom protein + positive control)
 python3 run_pipeline.py --target serbp1 --smoke-test
 python3 run_pipeline.py --target stm1 --smoke-test
 
-# 2. Full Eukaryota RefSeq Release run across all 8 divisions
+# 2. Full Eukaryota RefSeq Release run across all 8 divisions (preserves preset targets)
 python3 run_pipeline.py --target serbp1
 python3 run_pipeline.py --target stm1
 
-# 3. Run specific divisions or 80-file chunks (checkpointed via .done markers), then export CSVs
+# 3. Generic workflow for ANY new protein (local FASTA or Google Drive file ID; outputs CSVs + *_BLAST_parameters.md)
+python3 run_pipeline.py --name MYPROT_human --fasta /path/to/myprot.fasta --conserved-range 70-120 --positive-control XP_000000001.1 --smoke-test
+python3 run_pipeline.py --name MYPROT_human --fasta /path/to/myprot.fasta --conserved-range 70-120 --positive-control XP_000000001.1
+python3 run_pipeline.py --name MYPROT_human --drive-id <GDRIVE_FILE_ID> --full-evalue 1e-3 --seg-evalue 0.5
+
+# 4. Run specific divisions or 80-file chunks (checkpointed via .done markers), then export CSVs
 python3 run_pipeline.py --target stm1 --blast-only --divisions vertebrate_other --chunks 0
 python3 run_pipeline.py --target stm1 --blast-only --divisions vertebrate_other --chunks 1 2
 python3 run_pipeline.py --target stm1 --export-only
@@ -63,6 +68,12 @@ python3 build_local_db.py --divisions vertebrate_other --chunks 2
 python3 build_local_db.py --finalize
 ```
 
-When `/home/antigravity/blastdb/refseq_eukaryota/refseq_eukaryota.pal` exists on disk, `run_pipeline.py` automatically detects and searches it directly in ~3–4 minutes without re-downloading RefSeq divisions (pass `--no-local-db` to force streaming).
+### Persistent Local Eukaryota BLAST DB & Output Reports
+
+When `/home/antigravity/blastdb/refseq_eukaryota/refseq_eukaryota.pal` exists on disk, `run_pipeline.py` automatically detects and searches it directly in ~3–4 minutes without re-downloading RefSeq divisions (pass `--no-local-db` to force streaming):
+
+- **Database documentation**: [/home/antigravity/blastdb/refseq_eukaryota/README.md](/home/antigravity/blastdb/refseq_eukaryota/README.md) (RefSeq Release 238, `2026-11-09`, `78,488,560` sequences, `48,564,777,252` aa across 8 Eukaryota divisions, 15-day retention until `2026-12-31`).
+- **Outputs per run**: Gene-deduplicated and raw hit CSVs (`full_*`, optional `seg_*`, `*_phylum_summary.csv`) plus an automatically generated `<Name>_BLAST_parameters.md` run record inside the same output directory.
+- **Reusable skill**: [.agents/skills/eukaryota-homolog-blast/SKILL.md](.agents/skills/eukaryota-homolog-blast/SKILL.md).
 
 

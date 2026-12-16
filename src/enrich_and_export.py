@@ -59,8 +59,8 @@ DEDUP_COLUMNS = RAW_COLUMNS + [
 ]
 
 
-def build_summary_columns(seg_prefix: str = "seg180_225") -> list[str]:
-    return [
+def build_summary_columns(seg_prefix: str | None = "seg180_225") -> list[str]:
+    cols = [
         "supergroup",
         "kingdom",
         "phylum",
@@ -70,16 +70,20 @@ def build_summary_columns(seg_prefix: str = "seg180_225") -> list[str]:
         "full_best_evalue",
         "full_max_bit_score",
         "full_median_query_cover_pct",
-        f"{seg_prefix}_raw_hits",
-        f"{seg_prefix}_unique_genes",
-        f"{seg_prefix}_unique_species",
-        f"{seg_prefix}_best_evalue",
-        f"{seg_prefix}_max_bit_score",
-        f"{seg_prefix}_median_query_cover_pct",
-        "union_unique_genes",
-        "union_unique_species",
-        "representative_hits",
     ]
+    if seg_prefix:
+        cols.extend(
+            [
+                f"{seg_prefix}_raw_hits",
+                f"{seg_prefix}_unique_genes",
+                f"{seg_prefix}_unique_species",
+                f"{seg_prefix}_best_evalue",
+                f"{seg_prefix}_max_bit_score",
+                f"{seg_prefix}_median_query_cover_pct",
+            ]
+        )
+    cols.extend(["union_unique_genes", "union_unique_species", "representative_hits"])
+    return cols
 
 
 SUMMARY_COLUMNS = build_summary_columns()
@@ -361,7 +365,7 @@ def resolve_accession_metadata(
                         "protein_title": hdr_title,
                     }
 
-    # Final TaxID fallback via local taxdump organism name resolution
+    # Final TaxID fallback via local taxdump organism name or UniProt OX=/OS= resolution
     fallback_count = 0
     for acc, (hdr_title, hdr_org) in all_hits_header.items():
         rec = meta.setdefault(
@@ -370,8 +374,16 @@ def resolve_accession_metadata(
         )
         if not rec.get("protein_title") and hdr_title:
             rec["protein_title"] = hdr_title
-        if rec.get("taxid") is None and hdr_org:
-            tid = taxonomy.get_taxid_by_name(hdr_org)
+        if rec.get("taxid") is None:
+            tid = taxonomy.get_taxid_by_name(hdr_org) if hdr_org else None
+            if tid is None and hdr_title:
+                m_ox = re.search(r"\bOX=(\d+)\b", hdr_title)
+                if m_ox:
+                    tid = int(m_ox.group(1))
+                else:
+                    m_os = re.search(r"\bOS=(.+?)(?:\s+(?:OX|GN|PE|SV)=|$)", hdr_title)
+                    if m_os:
+                        tid = taxonomy.get_taxid_by_name(m_os.group(1))
             if tid is not None:
                 rec["taxid"] = tid
                 fallback_count += 1
@@ -501,7 +513,7 @@ def _build_phylum_summary(
     full_dedup: list[dict],
     seg_raw: list[dict],
     seg_dedup: list[dict],
-    seg_prefix: str = "seg180_225",
+    seg_prefix: str | None = "seg180_225",
 ) -> list[dict]:
     phylum_keys: set[tuple[str, str, str]] = set()
     for r in full_raw + seg_raw:
@@ -537,7 +549,6 @@ def _build_phylum_summary(
         union_genes = f_genes | s_genes
         union_species = f_species | s_species
 
-        # Build representative hits (up to 5 unique species/gene combos, preferring full hits then seg hits)
         reps: list[str] = []
         seen_rep_species: set[int] = set()
         for r in f_dd + s_dd:
@@ -550,32 +561,36 @@ def _build_phylum_summary(
             if len(reps) >= 5:
                 break
 
-        summary_rows.append(
-            {
-                "supergroup": sg,
-                "kingdom": kg,
-                "phylum": ph,
-                "full_raw_hits": len(f_raw),
-                "full_unique_genes": len(f_genes),
-                "full_unique_species": len(f_species),
-                "full_best_evalue": min(float(r["evalue"]) for r in f_raw) if f_raw else "",
-                "full_max_bit_score": max(float(r["bit_score"]) for r in f_raw) if f_raw else "",
-                "full_median_query_cover_pct": (
-                    round(statistics.median(float(r["query_cover_pct"]) for r in f_dd), 2) if f_dd else ""
-                ),
-                f"{seg_prefix}_raw_hits": len(s_raw),
-                f"{seg_prefix}_unique_genes": len(s_genes),
-                f"{seg_prefix}_unique_species": len(s_species),
-                f"{seg_prefix}_best_evalue": min(float(r["evalue"]) for r in s_raw) if s_raw else "",
-                f"{seg_prefix}_max_bit_score": max(float(r["bit_score"]) for r in s_raw) if s_raw else "",
-                f"{seg_prefix}_median_query_cover_pct": (
-                    round(statistics.median(float(r["query_cover_pct"]) for r in s_dd), 2) if s_dd else ""
-                ),
-                "union_unique_genes": len(union_genes),
-                "union_unique_species": len(union_species),
-                "representative_hits": "; ".join(reps),
-            }
-        )
+        row = {
+            "supergroup": sg,
+            "kingdom": kg,
+            "phylum": ph,
+            "full_raw_hits": len(f_raw),
+            "full_unique_genes": len(f_genes),
+            "full_unique_species": len(f_species),
+            "full_best_evalue": min(float(r["evalue"]) for r in f_raw) if f_raw else "",
+            "full_max_bit_score": max(float(r["bit_score"]) for r in f_raw) if f_raw else "",
+            "full_median_query_cover_pct": (
+                round(statistics.median(float(r["query_cover_pct"]) for r in f_dd), 2) if f_dd else ""
+            ),
+            "union_unique_genes": len(union_genes),
+            "union_unique_species": len(union_species),
+            "representative_hits": "; ".join(reps),
+        }
+        if seg_prefix:
+            row.update(
+                {
+                    f"{seg_prefix}_raw_hits": len(s_raw),
+                    f"{seg_prefix}_unique_genes": len(s_genes),
+                    f"{seg_prefix}_unique_species": len(s_species),
+                    f"{seg_prefix}_best_evalue": min(float(r["evalue"]) for r in s_raw) if s_raw else "",
+                    f"{seg_prefix}_max_bit_score": max(float(r["bit_score"]) for r in s_raw) if s_raw else "",
+                    f"{seg_prefix}_median_query_cover_pct": (
+                        round(statistics.median(float(r["query_cover_pct"]) for r in s_dd), 2) if s_dd else ""
+                    ),
+                }
+            )
+        summary_rows.append(row)
 
     summary_rows.sort(
         key=lambda r: (
@@ -599,10 +614,14 @@ def enrich_and_export_all(
 ) -> dict[str, Path]:
     cfg = target_cfg or TARGETS["serbp1"]
     full_q = queries[cfg.full_key]
-    seg_q = queries[cfg.seg_key]
-
     full_hits = aggregate_tsv_hits(tsv_by_query[cfg.full_key], full_q, evalue_scale=evalue_scale)
-    seg_hits = aggregate_tsv_hits(tsv_by_query[cfg.seg_key], seg_q, evalue_scale=evalue_scale)
+
+    has_seg = bool(cfg.seg_key and cfg.seg_key in queries)
+    if has_seg and cfg.seg_key:
+        seg_q = queries[cfg.seg_key]
+        seg_hits = aggregate_tsv_hits(tsv_by_query[cfg.seg_key], seg_q, evalue_scale=evalue_scale)
+    else:
+        seg_hits = {}
 
     all_headers: dict[str, tuple[str, str]] = {}
     for acc, h in full_hits.items():
@@ -614,17 +633,16 @@ def enrich_and_export_all(
     meta = resolve_accession_metadata(all_headers, cache_dir, taxonomy)
 
     full_raw = _build_euk_rows(full_hits, meta, taxonomy)
-    seg_raw = _build_euk_rows(seg_hits, meta, taxonomy)
+    seg_raw = _build_euk_rows(seg_hits, meta, taxonomy) if has_seg else []
 
-    # Cross-query membership flags
     full_acc_set = {r["accession"] for r in full_raw}
     seg_acc_set = {r["accession"] for r in seg_raw}
     full_gene_set = {_gene_key(r) for r in full_raw}
     seg_gene_set = {_gene_key(r) for r in seg_raw}
 
     for r in full_raw:
-        r["matched_in_other_query"] = r["accession"] in seg_acc_set
-        r["gene_matched_in_other_query"] = _gene_key(r) in seg_gene_set
+        r["matched_in_other_query"] = r["accession"] in seg_acc_set if has_seg else False
+        r["gene_matched_in_other_query"] = _gene_key(r) in seg_gene_set if has_seg else False
     for r in seg_raw:
         r["matched_in_other_query"] = r["accession"] in full_acc_set
         r["gene_matched_in_other_query"] = _gene_key(r) in full_gene_set
@@ -634,29 +652,30 @@ def enrich_and_export_all(
     seg_raw.sort(key=sort_key)
 
     full_dedup = _deduplicate_by_gene(full_raw)
-    seg_dedup = _deduplicate_by_gene(seg_raw)
-    summary_cols = build_summary_columns(cfg.seg_summary_prefix)
+    seg_dedup = _deduplicate_by_gene(seg_raw) if has_seg else []
+    summary_cols = build_summary_columns(cfg.seg_summary_prefix if has_seg else None)
     summary_rows = _build_phylum_summary(
         full_raw,
         full_dedup,
         seg_raw,
         seg_dedup,
-        seg_prefix=cfg.seg_summary_prefix,
+        seg_prefix=cfg.seg_summary_prefix if has_seg else None,
     )
 
     out_files = {
         "full_raw": out_dir / f"{cfg.file_prefix}_{cfg.full_key}_raw.csv",
         "full_dedup": out_dir / f"{cfg.file_prefix}_{cfg.full_key}_gene_dedup.csv",
-        "seg_raw": out_dir / f"{cfg.file_prefix}_{cfg.seg_key}_raw.csv",
-        "seg_dedup": out_dir / f"{cfg.file_prefix}_{cfg.seg_key}_gene_dedup.csv",
         "phylum_summary": out_dir / f"{cfg.file_prefix}_phylum_summary.csv",
     }
-
     _write_csv(out_files["full_raw"], RAW_COLUMNS, full_raw)
     _write_csv(out_files["full_dedup"], DEDUP_COLUMNS, full_dedup)
-    _write_csv(out_files["seg_raw"], RAW_COLUMNS, seg_raw)
-    _write_csv(out_files["seg_dedup"], DEDUP_COLUMNS, seg_dedup)
     _write_csv(out_files["phylum_summary"], summary_cols, summary_rows)
+
+    if has_seg and cfg.seg_key:
+        out_files["seg_raw"] = out_dir / f"{cfg.file_prefix}_{cfg.seg_key}_raw.csv"
+        out_files["seg_dedup"] = out_dir / f"{cfg.file_prefix}_{cfg.seg_key}_gene_dedup.csv"
+        _write_csv(out_files["seg_raw"], RAW_COLUMNS, seg_raw)
+        _write_csv(out_files["seg_dedup"], DEDUP_COLUMNS, seg_dedup)
 
     print(
         f"[EXPORT:{cfg.target_id}] full_raw={len(full_raw)}, full_dedup={len(full_dedup)} | "

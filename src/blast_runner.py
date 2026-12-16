@@ -217,6 +217,7 @@ class LocalRefSeqBlastRunner:
         queries: dict[str, QuerySpec],
         target: str = "serbp1",
         force: bool = False,
+        extra_accs: list[str] | None = None,
     ) -> dict[str, Path]:
         """Build a mini local BLAST DB of positive controls and BLAST against it."""
         smoke_dir = self.cache_dir / "smoke_work"
@@ -228,13 +229,19 @@ class LocalRefSeqBlastRunner:
             faa_path = smoke_dir / "smoke_stm1.faa"
             db_prefix = smoke_dir / "stm1_db"
             uids = ["NP_013251.1", "NP_001018078.1"]
-        else:
+        elif target == "serbp1":
             faa_path = smoke_dir / "smoke_controls.faa"
             db_prefix = smoke_dir / "human_db"
             uids = []
+        else:
+            safe_t = re.sub(r"[^A-Za-z0-9_]+", "_", target).strip("_") or "custom"
+            faa_path = smoke_dir / f"smoke_{safe_t}.faa"
+            db_prefix = smoke_dir / f"{safe_t}_db"
+            uids = list(dict.fromkeys(a.strip() for a in (extra_accs or []) if a.strip()))
 
         if force or not faa_path.exists() or faa_path.stat().st_size == 0:
-            if target != "stm1":
+            chunks: list[bytes] = []
+            if target == "serbp1":
                 term = '(GeneID:26135[UID] OR GeneID:22927[UID] OR "SERBP1"[Gene] OR "HABP4"[Gene]) AND txid9606[Organism] AND srcdb_refseq[PROP]'
                 esearch_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?" + urllib.parse.urlencode(
                     {"db": "protein", "term": term, "retmax": "200", "retmode": "json"}
@@ -254,20 +261,31 @@ class LocalRefSeqBlastRunner:
                     uids.append("XP_004342189.1")
                 time.sleep(0.45)
 
-            post_data = urllib.parse.urlencode(
-                {
-                    "db": "protein",
-                    "id": ",".join(uids),
-                    "rettype": "fasta",
-                    "retmode": "text",
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
-                data=post_data,
-            )
-            fasta_bytes = urlopen_ipv4(req, timeout=60)
-            faa_path.write_bytes(fasta_bytes)
+            if uids:
+                post_data = urllib.parse.urlencode(
+                    {
+                        "db": "protein",
+                        "id": ",".join(uids),
+                        "rettype": "fasta",
+                        "retmode": "text",
+                    }
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+                    data=post_data,
+                )
+                chunks.append(urlopen_ipv4(req, timeout=60))
+
+            if target not in ("serbp1", "stm1"):
+                full_q = max(queries.values(), key=lambda q: q.length)
+                hdr = (
+                    full_q.header
+                    if ("[" in full_q.header or "OX=" in full_q.header)
+                    else f"{full_q.header} [Homo sapiens]"
+                )
+                chunks.append(f"{hdr}\n{full_q.sequence}\n".encode("utf-8"))
+
+            faa_path.write_bytes(b"\n".join(chunks))
 
         subprocess.run(
             [
