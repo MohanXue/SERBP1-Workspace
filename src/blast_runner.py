@@ -17,8 +17,8 @@ from src.queries import QuerySpec
 force_ipv4()
 
 REFSEQ_RELEASE_BASE = "https://ftp.ncbi.nlm.nih.gov/refseq/release"
-REFSEQ_METADATA_URL = "https://ftp.ncbi.nlm.nih.gov/blast/db/refseq_protein-prot-metadata.json"
-DEFAULT_DBSIZE = 166130582801
+PRELIM_EUK_DBSIZE = 50_000_000_000
+PRELIM_EVALUE_MULTIPLIER = 3.0
 MAX_TARGET_SEQS = 500000
 OUTFMT = "6 saccver slen qstart qend sstart send length pident ppos evalue bitscore stitle"
 
@@ -34,36 +34,59 @@ EUKARYOTA_DIVISIONS: list[str] = [
 ]
 
 
-def get_refseq_dbsize(cache_dir: Path) -> int:
-    """Fetch official refseq_protein total database letters for exact E-value parity."""
-    cache_path = cache_dir / "refseq_dbsize.json"
-    if cache_path.exists() and cache_path.stat().st_size > 0:
-        try:
-            data = json.loads(cache_path.read_text(encoding="utf-8"))
-            val = int(data["number_of_letters"])
-            if val > 10_000_000_000:
-                return val
-        except Exception:
-            pass
-
-    dbsize = DEFAULT_DBSIZE
-    source = "fallback_default"
-    try:
-        raw = urlopen_ipv4(REFSEQ_METADATA_URL, timeout=20)
-        meta = json.loads(raw.decode("utf-8"))
-        val = int(meta["number-of-letters"])
-        if val > 10_000_000_000:
-            dbsize = val
-            source = REFSEQ_METADATA_URL
-    except Exception as exc:
-        print(f"[WARN] Could not fetch {REFSEQ_METADATA_URL} ({exc}); using fallback dbsize={dbsize}", flush=True)
-
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(
-        json.dumps({"number_of_letters": dbsize, "source": source}, indent=2),
-        encoding="utf-8",
+def get_blastdb_stats(db_prefix: Path) -> tuple[int, int]:
+    """Return (num_sequences, total_residues) from blastdbcmd -info."""
+    out = subprocess.check_output(
+        ["blastdbcmd", "-db", str(db_prefix), "-info"],
+        text=True,
     )
-    return dbsize
+    m = re.search(r"([\d,]+)\s+sequences;\s+([\d,]+)\s+total residues", out)
+    if not m:
+        raise RuntimeError(f"Could not parse blastdbcmd -info output for {db_prefix}:\n{out}")
+    num_seqs = int(m.group(1).replace(",", ""))
+    total_residues = int(m.group(2).replace(",", ""))
+    if num_seqs <= 0 or total_residues <= 0:
+        raise RuntimeError(f"Invalid BLASTDB stats for {db_prefix}: seqs={num_seqs}, residues={total_residues}")
+    return num_seqs, total_residues
+
+
+def compute_exact_eukaryota_dbsize(cache_dir: Path) -> tuple[int, int, int]:
+    """Sum exact Eukaryota sequence/residue totals across all 8 divisions and verify prelim_dbsize."""
+    tsv_dir = cache_dir / "tsv"
+    exact_residues = 0
+    exact_sequences = 0
+    prelim_dbsizes: set[int] = set()
+    per_division: dict[str, dict[str, int]] = {}
+
+    for div in EUKARYOTA_DIVISIONS:
+        done_marker = tsv_dir / f"{div}.done"
+        if not done_marker.exists():
+            raise FileNotFoundError(f"Missing completed division checkpoint: {done_marker}")
+        data = json.loads(done_marker.read_text(encoding="utf-8"))
+        div_res = int(data.get("total_residues", 0))
+        div_seq = int(data.get("total_sequences", 0))
+        p_db = int(data.get("prelim_dbsize", 0))
+        if div_res <= 0 or div_seq <= 0 or p_db <= 0:
+            raise ValueError(f"Invalid or missing residue/prelim_dbsize stats in {done_marker}: {data}")
+        exact_residues += div_res
+        exact_sequences += div_seq
+        prelim_dbsizes.add(p_db)
+        per_division[div] = {"total_sequences": div_seq, "total_residues": div_res}
+
+    if len(prelim_dbsizes) != 1:
+        raise ValueError(f"Inconsistent prelim_dbsize values across divisions: {prelim_dbsizes}")
+
+    prelim_dbsize = next(iter(prelim_dbsizes))
+    summary = {
+        "exact_sequences": exact_sequences,
+        "exact_residues": exact_residues,
+        "prelim_dbsize": prelim_dbsize,
+        "evalue_scale": exact_residues / prelim_dbsize,
+        "per_division": per_division,
+    }
+    out_path = cache_dir / "eukaryota_dbsize.json"
+    out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return exact_residues, prelim_dbsize, exact_sequences
 
 
 def list_division_faa_files(division: str) -> list[str]:
@@ -74,7 +97,6 @@ def list_division_faa_files(division: str) -> list[str]:
         timeout=60,
     )
     matches = re.findall(r'href="([^"]+\.protein\.faa\.gz)"', html)
-    # Preserve order and deduplicate
     seen: set[str] = set()
     files: list[str] = []
     for name in matches:
@@ -132,7 +154,9 @@ def run_local_blastp(
     dbsize: int,
     out_tsv: Path,
     num_threads: int = 4,
+    evalue_override: float | None = None,
 ) -> None:
+    eval_cutoff = evalue_override if evalue_override is not None else query.evalue
     cmd = [
         "blastp",
         "-db",
@@ -150,7 +174,7 @@ def run_local_blastp(
         "-comp_based_stats",
         str(query.comp_based_stats),
         "-evalue",
-        str(query.evalue),
+        str(eval_cutoff),
         "-dbsize",
         str(dbsize),
         "-max_target_seqs",
@@ -172,23 +196,23 @@ class LocalRefSeqBlastRunner:
     def __init__(self, cache_dir: Path) -> None:
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.dbsize = get_refseq_dbsize(cache_dir)
+        self.prelim_dbsize = PRELIM_EUK_DBSIZE
 
     def run_smoke_test(self, queries: dict[str, QuerySpec], force: bool = False) -> dict[str, Path]:
-        """Build a mini local BLAST DB of Homo sapiens SERBP1 & HABP4 RefSeq proteins and BLAST against it."""
+        """Build a mini local BLAST DB of Homo sapiens SERBP1/HABP4 and Acanthamoeba castellanii XP_004342189.1."""
         smoke_dir = self.cache_dir / "smoke_work"
         smoke_tsv_dir = self.cache_dir / "smoke_tsv"
         smoke_dir.mkdir(parents=True, exist_ok=True)
         smoke_tsv_dir.mkdir(parents=True, exist_ok=True)
 
-        faa_path = smoke_dir / "human_serbp1_habp4.faa"
+        faa_path = smoke_dir / "smoke_controls.faa"
         if force or not faa_path.exists() or faa_path.stat().st_size == 0:
             term = '(GeneID:26135[UID] OR GeneID:22927[UID] OR "SERBP1"[Gene] OR "HABP4"[Gene]) AND txid9606[Organism] AND srcdb_refseq[PROP]'
             esearch_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?" + urllib.parse.urlencode(
                 {"db": "protein", "term": term, "retmax": "200", "retmode": "json"}
             )
             payload = json.loads(urlopen_ipv4(esearch_url, timeout=30).decode("utf-8"))
-            uids = payload.get("esearchresult", {}).get("idlist", [])
+            uids = list(payload.get("esearchresult", {}).get("idlist", []))
             if not uids:
                 uids = [
                     "NP_001018077.1",
@@ -198,6 +222,8 @@ class LocalRefSeqBlastRunner:
                     "NP_055097.2",
                     "XP_011539711.1",
                 ]
+            if "XP_004342189.1" not in uids:
+                uids.append("XP_004342189.1")
             time.sleep(0.45)
             post_data = urllib.parse.urlencode(
                 {
@@ -223,7 +249,7 @@ class LocalRefSeqBlastRunner:
                 "-dbtype",
                 "prot",
                 "-title",
-                "human_smoke",
+                "smoke_controls",
                 "-out",
                 str(db_prefix),
             ],
@@ -234,10 +260,17 @@ class LocalRefSeqBlastRunner:
         outputs: dict[str, Path] = {}
         for qname, q in queries.items():
             tsv_out = smoke_tsv_dir / f"{qname}__smoke.tsv"
-            run_local_blastp(db_prefix, q, self.dbsize, tsv_out, num_threads=4)
+            run_local_blastp(
+                db_prefix,
+                q,
+                self.prelim_dbsize,
+                tsv_out,
+                num_threads=4,
+                evalue_override=None,
+            )
             outputs[qname] = tsv_out
             n_lines = sum(1 for _ in tsv_out.open("r", encoding="utf-8"))
-            print(f"[SMOKE BLAST] {qname}: {n_lines} HSP lines (dbsize={self.dbsize})", flush=True)
+            print(f"[SMOKE BLAST] {qname}: {n_lines} HSP lines (dbsize={self.prelim_dbsize})", flush=True)
         return outputs
 
     def run_full_eukaryota(
@@ -346,8 +379,17 @@ class LocalRefSeqBlastRunner:
                         for fut in concurrent.futures.as_completed(futs):
                             shard_dbs.append(fut.result())
                     shard_dbs.sort()
+
+                    chunk_seqs = 0
+                    chunk_residues = 0
+                    for db_prefix in shard_dbs:
+                        s_seqs, s_res = get_blastdb_stats(db_prefix)
+                        chunk_seqs += s_seqs
+                        chunk_residues += s_res
+
                     print(
-                        f"[BLASTDB]     {div} c{c_idx}: built {len(shard_dbs)} shards in {time.time() - t_db0:.1f}s",
+                        f"[BLASTDB]     {div} c{c_idx}: built {len(shard_dbs)} shards "
+                        f"({chunk_seqs:,} seqs, {chunk_residues:,} residues) in {time.time() - t_db0:.1f}s",
                         flush=True,
                     )
 
@@ -356,10 +398,18 @@ class LocalRefSeqBlastRunner:
                     for qname, q in queries.items():
                         tmp_chunk = chunks_dir / f"{qname}__{div}_c{c_idx}.tsv.tmp"
                         tmp_chunk.unlink(missing_ok=True)
+                        prelim_eval = q.evalue * PRELIM_EVALUE_MULTIPLIER
                         with tmp_chunk.open("w", encoding="utf-8") as out_fh:
                             for s_idx, db_prefix in enumerate(shard_dbs):
                                 shard_tsv = work_dir / f"{qname}_shard_{s_idx}.tsv"
-                                run_local_blastp(db_prefix, q, self.dbsize, shard_tsv, num_threads=4)
+                                run_local_blastp(
+                                    db_prefix,
+                                    q,
+                                    self.prelim_dbsize,
+                                    shard_tsv,
+                                    num_threads=4,
+                                    evalue_override=prelim_eval,
+                                )
                                 with shard_tsv.open("r", encoding="utf-8") as in_fh:
                                     shutil.copyfileobj(in_fh, out_fh)
                                 shard_tsv.unlink(missing_ok=True)
@@ -373,6 +423,10 @@ class LocalRefSeqBlastRunner:
                                 "chunk_index": c_idx,
                                 "num_chunks": num_chunks,
                                 "files": len(c_files),
+                                "total_sequences": chunk_seqs,
+                                "total_residues": chunk_residues,
+                                "prelim_dbsize": self.prelim_dbsize,
+                                "prelim_evalue_multiplier": PRELIM_EVALUE_MULTIPLIER,
                                 "hsp_counts": c_counts,
                                 "elapsed_sec": round(time.time() - t_start, 2),
                             },
@@ -394,6 +448,13 @@ class LocalRefSeqBlastRunner:
                 for idx in range(num_chunks)
             )
             if all_chunks_done:
+                div_seqs = 0
+                div_residues = 0
+                for idx in range(num_chunks):
+                    c_meta = json.loads((chunks_dir / f"{div}_c{idx}.done").read_text(encoding="utf-8"))
+                    div_seqs += int(c_meta["total_sequences"])
+                    div_residues += int(c_meta["total_residues"])
+
                 div_counts: dict[str, int] = {}
                 for qname in queries:
                     tmp_final = tsv_dir / f"{qname}__{div}.tsv.tmp"
@@ -412,13 +473,19 @@ class LocalRefSeqBlastRunner:
                             "division": div,
                             "files": len(filenames),
                             "chunks": num_chunks,
-                            "dbsize": self.dbsize,
+                            "total_sequences": div_seqs,
+                            "total_residues": div_residues,
+                            "prelim_dbsize": self.prelim_dbsize,
+                            "prelim_evalue_multiplier": PRELIM_EVALUE_MULTIPLIER,
                             "hsp_counts": div_counts,
                         },
                         indent=2,
                     ),
                     encoding="utf-8",
                 )
-                print(f"[DIV MERGED]  {div}: {num_chunks} chunk(s), HSPs={div_counts}", flush=True)
+                print(
+                    f"[DIV MERGED]  {div}: {num_chunks} chunk(s), {div_seqs:,} seqs, {div_residues:,} residues, HSPs={div_counts}",
+                    flush=True,
+                )
 
         return results

@@ -5,7 +5,11 @@ import argparse
 import csv
 from pathlib import Path
 
-from src.blast_runner import LocalRefSeqBlastRunner
+from src.blast_runner import (
+    EUKARYOTA_DIVISIONS,
+    LocalRefSeqBlastRunner,
+    compute_exact_eukaryota_dbsize,
+)
 from src.enrich_and_export import enrich_and_export_all
 from src.net_utils import force_ipv4
 from src.queries import prepare_queries
@@ -15,7 +19,7 @@ DEFAULT_CACHE_DIR = Path("/tmp/serbp1_blast_cache")
 DEFAULT_REPO_DIR = Path(__file__).resolve().parent
 
 
-def verify_outputs(out_files: dict[str, Path], taxonomy: TaxonomyDB, is_smoke: bool) -> None:
+def verify_outputs(out_files: dict[str, Path], taxonomy: TaxonomyDB, is_smoke: bool) -> bool:
     expected_keys = ["full_raw", "full_dedup", "seg_raw", "seg_dedup", "phylum_summary"]
     for k in expected_keys:
         p = out_files[k]
@@ -81,18 +85,60 @@ def verify_outputs(out_files: dict[str, Path], taxonomy: TaxonomyDB, is_smoke: b
             f"Expected >=2 SERBP1 isoforms in full_raw for human, got {len(human_full_raw_serbp1)}"
         )
 
+    # Check Acanthamoeba castellanii XP_004342189.1 positive control in conserved 180-225
+    acanth_raw = [
+        r
+        for r in loaded["seg_raw"]
+        if r["accession"] == "XP_004342189.1" or int(r["species_taxid"]) == 5755
+    ]
+    acanth_dedup = [
+        r
+        for r in loaded["seg_dedup"]
+        if r["accession"] == "XP_004342189.1" or int(r["species_taxid"]) == 5755
+    ]
+    pos_ctrl_ok = any(r["accession"] == "XP_004342189.1" for r in acanth_raw) and any(
+        r["accession"] == "XP_004342189.1" for r in acanth_dedup
+    )
+
+    if is_smoke:
+        if not pos_ctrl_ok:
+            raise AssertionError("Positive control Acanthamoeba castellanii XP_004342189.1 missing in smoke test")
+        xp_row = next(r for r in acanth_dedup if r["accession"] == "XP_004342189.1")
+        qcov = float(xp_row["query_cover_pct"])
+        ev = float(xp_row["evalue"])
+        if not (70.0 <= qcov <= 85.0) or ev > 0.5:
+            raise AssertionError(f"Smoke test positive control out of expected range: qcov={qcov}, evalue={ev}")
+
     mode_lbl = "SMOKE TEST" if is_smoke else "FULL EUKARYOTA"
     print(f"[VERIFY PASSED - {mode_lbl}]", flush=True)
     for key in expected_keys:
         print(f"  {key:15s}: {len(loaded[key]):6d} rows -> {out_files[key]}", flush=True)
+
+    if pos_ctrl_ok:
+        xp_row = next(r for r in acanth_dedup if r["accession"] == "XP_004342189.1")
+        print(
+            "[POSITIVE CONTROL FOUND] Acanthamoeba castellanii XP_004342189.1 | "
+            f"gene_id={xp_row['gene_id']} | phylum={xp_row['supergroup']}/{xp_row['phylum']} | "
+            f"query_cover_pct={xp_row['query_cover_pct']}% | pct_identity={xp_row['pct_identity']}% | "
+            f"bit_score={xp_row['bit_score']} | evalue={xp_row['evalue']}",
+            flush=True,
+        )
+    else:
+        print(
+            "[POSITIVE CONTROL MISSING] Acanthamoeba castellanii XP_004342189.1 not found in seg_raw/seg_dedup",
+            flush=True,
+        )
+
     if not is_smoke:
-        print("  Top 10 phyla by union_unique_species:", flush=True)
-        for r in loaded["phylum_summary"][:10]:
+        print(f"  Phyla ({len(loaded['phylum_summary'])} total) by union_unique_species:", flush=True)
+        for r in loaded["phylum_summary"]:
             print(
-                f"    {r['kingdom']:25s} | {r['phylum']:30s} | union_species={r['union_unique_species']:>4s} "
+                f"    {r['kingdom']:30s} | {r['phylum']:34s} | union_sp={r['union_unique_species']:>4s} "
                 f"| full_sp={r['full_unique_species']:>4s} | seg_sp={r['seg180_225_unique_species']:>4s}",
                 flush=True,
             )
+
+    return pos_ctrl_ok
 
 
 def main() -> None:
@@ -103,7 +149,7 @@ def main() -> None:
     parser.add_argument(
         "--smoke-test",
         action="store_true",
-        help="Run fast Homo sapiens (SERBP1 + HABP4) smoke test instead of full Eukaryota.",
+        help="Run fast Homo sapiens + Acanthamoeba castellanii smoke test instead of full Eukaryota.",
     )
     parser.add_argument(
         "--export-only",
@@ -158,11 +204,11 @@ def main() -> None:
         out_dir = args.out_dir or (cache_dir / "smoke_results")
         smoke_tsvs = runner.run_smoke_test(queries, force=args.force)
         tsv_by_query = {qn: [p] for qn, p in smoke_tsvs.items()}
-        out_files = enrich_and_export_all(queries, tsv_by_query, cache_dir, out_dir, taxonomy)
+        out_files = enrich_and_export_all(
+            queries, tsv_by_query, cache_dir, out_dir, taxonomy, evalue_scale=1.0
+        )
         verify_outputs(out_files, taxonomy, is_smoke=True)
     else:
-        from src.blast_runner import EUKARYOTA_DIVISIONS
-
         out_dir = args.out_dir or (DEFAULT_REPO_DIR / "results" / "serbp1_human")
         if args.export_only:
             tsv_dir = cache_dir / "tsv"
@@ -181,8 +227,18 @@ def main() -> None:
             if args.blast_only:
                 print("[BLAST ONLY DONE]", flush=True)
                 return
+
+        exact_residues, prelim_dbsize, exact_seqs = compute_exact_eukaryota_dbsize(cache_dir)
+        evalue_scale = exact_residues / prelim_dbsize
+        print(
+            f"[EUKARYOTA DBSIZE] exact_sequences={exact_seqs:,}, exact_residues={exact_residues:,}, "
+            f"prelim_dbsize={prelim_dbsize:,}, evalue_scale={evalue_scale:.6f}",
+            flush=True,
+        )
         taxonomy = TaxonomyDB(cache_dir)
-        out_files = enrich_and_export_all(queries, tsv_by_query, cache_dir, out_dir, taxonomy)
+        out_files = enrich_and_export_all(
+            queries, tsv_by_query, cache_dir, out_dir, taxonomy, evalue_scale=evalue_scale
+        )
         verify_outputs(out_files, taxonomy, is_smoke=False)
 
 

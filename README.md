@@ -18,14 +18,14 @@ Source reference (read-only from Google Drive): `Q8NC51-2|SERBP1_HUMAN Isoform 2
    - Matrix: `BLOSUM45`, Gap costs: `15 2`
    - Word size: `2`
    - Low-complexity filter (`-seg`): `no`
-   - Composition-based statistics: `0`
+   - Composition-based statistics: `2`
    - E-value threshold: `<= 0.5`
 
-## Overcoming the 5,000-Hit Ceiling & E-Value Parity
+## Overcoming the 5,000-Hit Ceiling & Eukaryota-Only Effective Search Space
 
-Instead of NCBI Web QBlast (which caps hits at 5,000 and aggressively throttles automated jobs), the pipeline streams all **8 Eukaryotic divisions** of official NCBI RefSeq Release (`mitochondrion`, `plastid`, `protozoa`, `fungi`, `plant`, `vertebrate_mammalian`, `invertebrate`, `vertebrate_other`) division-by-division, builds temporary multi-threaded local BLAST+ databases (`makeblastdb`), runs `blastp -max_target_seqs 500000 -dbsize <refseq_protein_letters>`, and cleans up each temporary database before moving to the next division.
+Instead of NCBI Web QBlast (which caps hits at 5,000 and aggressively throttles automated jobs), the pipeline streams all **8 Eukaryotic divisions** of official NCBI RefSeq Release (`mitochondrion`, `plastid`, `protozoa`, `fungi`, `plant`, `vertebrate_mammalian`, `invertebrate`, `vertebrate_other`) division-by-division, builds temporary multi-threaded local BLAST+ databases (`makeblastdb`), runs `blastp -max_target_seqs 500000` with a preliminary `-dbsize 50000000000` (and 3x generous E-value capture margin), records exact residue counts per shard via `blastdbcmd -info`, and cleans up each temporary database before moving to the next division.
 
-- Passing `-dbsize` from `refseq_protein-prot-metadata.json` (`166,130,582,801` aa) ensures **exact E-value parity** with NCBI's full `refseq_protein` database.
+- Once all 8 divisions complete, HSP E-values are rescaled linearly to the **exact total Eukaryota-only RefSeq protein residue count** (`evalue_exact = evalue_prelim * (exact_euk_residues / 50000000000)`) and filtered strictly at `<= 1e-3` (full) and `<= 0.5` (`180–225`), avoiding search-space inflation from non-Eukaryotic (bacterial/archaeal) RefSeq sequences.
 - Peak temporary disk usage stays under ~18 GB.
 
 ## Isoform Collapse vs. Paralog Preservation

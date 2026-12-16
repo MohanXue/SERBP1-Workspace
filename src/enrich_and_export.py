@@ -134,7 +134,11 @@ def compute_union_coverage_pct(hsps: list[HspRecord], query_len: int) -> float:
     return round(min(100.0, 100.0 * covered / query_len), 2)
 
 
-def aggregate_tsv_hits(tsv_paths: list[Path], query: QuerySpec) -> dict[str, dict]:
+def aggregate_tsv_hits(
+    tsv_paths: list[Path],
+    query: QuerySpec,
+    evalue_scale: float = 1.0,
+) -> dict[str, dict]:
     by_acc: dict[str, list[HspRecord]] = defaultdict(list)
     seen_hsp_keys: dict[str, set[tuple]] = defaultdict(set)
 
@@ -158,11 +162,13 @@ def aggregate_tsv_hits(tsv_paths: list[Path], query: QuerySpec) -> dict[str, dic
                 length = int(parts[6])
                 pident = float(parts[7])
                 ppos = float(parts[8])
-                evalue = float(parts[9])
+                scaled_eval = float(parts[9]) * evalue_scale
+                if scaled_eval > query.evalue:
+                    continue
                 bitscore = float(parts[10])
                 stitle = parts[11]
 
-                dedup_sig = (qstart, qend, sstart, send, length, bitscore, evalue)
+                dedup_sig = (qstart, qend, sstart, send, length, bitscore, round(scaled_eval, 12))
                 if dedup_sig in seen_hsp_keys[saccver]:
                     continue
                 seen_hsp_keys[saccver].add(dedup_sig)
@@ -176,7 +182,7 @@ def aggregate_tsv_hits(tsv_paths: list[Path], query: QuerySpec) -> dict[str, dic
                         length=length,
                         pident=pident,
                         ppos=ppos,
-                        evalue=evalue,
+                        evalue=scaled_eval,
                         bitscore=bitscore,
                         stitle=stitle,
                     )
@@ -187,6 +193,7 @@ def aggregate_tsv_hits(tsv_paths: list[Path], query: QuerySpec) -> dict[str, dic
         min_eval = min(h.evalue for h in hsps)
         if min_eval > query.evalue:
             continue
+        formatted_eval = 0.0 if min_eval == 0.0 else float(f"{min_eval:.4g}")
         best = max(hsps, key=lambda h: (h.bitscore, -h.evalue, h.length))
         header_title, header_org = parse_stitle(acc, best.stitle)
         aggregated[acc] = {
@@ -203,7 +210,7 @@ def aggregate_tsv_hits(tsv_paths: list[Path], query: QuerySpec) -> dict[str, dic
             "num_hsps": len(hsps),
             "bit_score": round(best.bitscore, 2),
             "total_bit_score": round(sum(h.bitscore for h in hsps), 2),
-            "evalue": min_eval,
+            "evalue": formatted_eval,
             "header_title": header_title,
             "header_organism": header_org,
         }
@@ -581,12 +588,13 @@ def enrich_and_export_all(
     cache_dir: Path,
     out_dir: Path,
     taxonomy: TaxonomyDB,
+    evalue_scale: float = 1.0,
 ) -> dict[str, Path]:
     full_q = queries["full_1_402"]
     seg_q = queries["conserved_180_225"]
 
-    full_hits = aggregate_tsv_hits(tsv_by_query["full_1_402"], full_q)
-    seg_hits = aggregate_tsv_hits(tsv_by_query["conserved_180_225"], seg_q)
+    full_hits = aggregate_tsv_hits(tsv_by_query["full_1_402"], full_q, evalue_scale=evalue_scale)
+    seg_hits = aggregate_tsv_hits(tsv_by_query["conserved_180_225"], seg_q, evalue_scale=evalue_scale)
 
     all_headers: dict[str, tuple[str, str]] = {}
     for acc, h in full_hits.items():

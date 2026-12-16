@@ -97,7 +97,7 @@ def prepare_queries(cache_dir: Path) -> dict[str, QuerySpec]:
             gapextend=2,
             word_size=2,
             seg="no",
-            comp_based_stats="0",
+            comp_based_stats="2",
             evalue=0.5,
         ),
     }
