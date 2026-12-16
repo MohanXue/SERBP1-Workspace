@@ -12,14 +12,19 @@ from src.blast_runner import (
 )
 from src.enrich_and_export import enrich_and_export_all
 from src.net_utils import force_ipv4
-from src.queries import prepare_queries
+from src.queries import TargetConfig, get_target_config, prepare_queries
 from src.taxonomy import TaxonomyDB
 
 DEFAULT_CACHE_DIR = Path("/tmp/serbp1_blast_cache")
 DEFAULT_REPO_DIR = Path(__file__).resolve().parent
 
 
-def verify_outputs(out_files: dict[str, Path], taxonomy: TaxonomyDB, is_smoke: bool) -> bool:
+def verify_outputs(
+    out_files: dict[str, Path],
+    taxonomy: TaxonomyDB,
+    is_smoke: bool,
+    target_cfg: TargetConfig,
+) -> bool:
     expected_keys = ["full_raw", "full_dedup", "seg_raw", "seg_dedup", "phylum_summary"]
     for k in expected_keys:
         p = out_files[k]
@@ -61,80 +66,106 @@ def verify_outputs(out_files: dict[str, Path], taxonomy: TaxonomyDB, is_smoke: b
             if ev > max_eval:
                 raise AssertionError(f"E-value {ev} > {max_eval} in {key}: {r['accession']}")
 
-    # Check Homo sapiens SERBP1 (26135) & HABP4 (22927) isoform collapse + paralog preservation
-    for key in ("full_dedup", "seg_dedup"):
-        human_rows = [r for r in loaded[key] if int(r["species_taxid"]) == 9606]
-        human_gids = {r["gene_id"]: r for r in human_rows}
-        if "26135" not in human_gids:
-            raise AssertionError(f"Human SERBP1 (GeneID 26135) missing from {key}")
-        if "22927" not in human_gids:
-            raise AssertionError(f"Human paralog HABP4 (GeneID 22927) missing from {key}")
+    pos_ctrl_ok = True
+    if target_cfg.target_id == "serbp1":
+        # Check Homo sapiens SERBP1 (26135) & HABP4 (22927) isoform collapse + paralog preservation
+        for key in ("full_dedup", "seg_dedup"):
+            human_rows = [r for r in loaded[key] if int(r["species_taxid"]) == 9606]
+            human_gids = {r["gene_id"]: r for r in human_rows}
+            if "26135" not in human_gids:
+                raise AssertionError(f"Human SERBP1 (GeneID 26135) missing from {key}")
+            if "22927" not in human_gids:
+                raise AssertionError(f"Human paralog HABP4 (GeneID 22927) missing from {key}")
 
-        serbp1_count = sum(1 for r in human_rows if r["gene_id"] == "26135")
-        if serbp1_count != 1:
-            raise AssertionError(f"Expected 1 collapsed SERBP1 row in {key}, got {serbp1_count}")
-        if int(human_gids["26135"]["species_paralog_count"]) < 2:
-            raise AssertionError(f"Expected human species_paralog_count >= 2 in {key}")
+            serbp1_count = sum(1 for r in human_rows if r["gene_id"] == "26135")
+            if serbp1_count != 1:
+                raise AssertionError(f"Expected 1 collapsed SERBP1 row in {key}, got {serbp1_count}")
+            if int(human_gids["26135"]["species_paralog_count"]) < 2:
+                raise AssertionError(f"Expected human species_paralog_count >= 2 in {key}")
 
-    # Verify full_raw had multiple SERBP1 isoforms that collapsed in full_dedup
-    human_full_raw_serbp1 = [
-        r for r in loaded["full_raw"] if int(r["species_taxid"]) == 9606 and r["gene_id"] == "26135"
-    ]
-    if len(human_full_raw_serbp1) < 2:
-        raise AssertionError(
-            f"Expected >=2 SERBP1 isoforms in full_raw for human, got {len(human_full_raw_serbp1)}"
+        human_full_raw_serbp1 = [
+            r for r in loaded["full_raw"] if int(r["species_taxid"]) == 9606 and r["gene_id"] == "26135"
+        ]
+        if len(human_full_raw_serbp1) < 2:
+            raise AssertionError(
+                f"Expected >=2 SERBP1 isoforms in full_raw for human, got {len(human_full_raw_serbp1)}"
+            )
+
+        acanth_raw = [
+            r
+            for r in loaded["seg_raw"]
+            if r["accession"] == "XP_004342189.1" or int(r["species_taxid"]) == 5755
+        ]
+        acanth_dedup = [
+            r
+            for r in loaded["seg_dedup"]
+            if r["accession"] == "XP_004342189.1" or int(r["species_taxid"]) == 5755
+        ]
+        pos_ctrl_ok = any(r["accession"] == "XP_004342189.1" for r in acanth_raw) and any(
+            r["accession"] == "XP_004342189.1" for r in acanth_dedup
         )
 
-    # Check Acanthamoeba castellanii XP_004342189.1 positive control in conserved 180-225
-    acanth_raw = [
-        r
-        for r in loaded["seg_raw"]
-        if r["accession"] == "XP_004342189.1" or int(r["species_taxid"]) == 5755
-    ]
-    acanth_dedup = [
-        r
-        for r in loaded["seg_dedup"]
-        if r["accession"] == "XP_004342189.1" or int(r["species_taxid"]) == 5755
-    ]
-    pos_ctrl_ok = any(r["accession"] == "XP_004342189.1" for r in acanth_raw) and any(
-        r["accession"] == "XP_004342189.1" for r in acanth_dedup
-    )
+        if is_smoke:
+            if not pos_ctrl_ok:
+                raise AssertionError("Positive control Acanthamoeba castellanii XP_004342189.1 missing in smoke test")
+            xp_row = next(r for r in acanth_dedup if r["accession"] == "XP_004342189.1")
+            qcov = float(xp_row["query_cover_pct"])
+            ev = float(xp_row["evalue"])
+            if not (70.0 <= qcov <= 85.0) or ev > 0.5:
+                raise AssertionError(f"Smoke test positive control out of expected range: qcov={qcov}, evalue={ev}")
 
-    if is_smoke:
-        if not pos_ctrl_ok:
-            raise AssertionError("Positive control Acanthamoeba castellanii XP_004342189.1 missing in smoke test")
-        xp_row = next(r for r in acanth_dedup if r["accession"] == "XP_004342189.1")
-        qcov = float(xp_row["query_cover_pct"])
-        ev = float(xp_row["evalue"])
-        if not (70.0 <= qcov <= 85.0) or ev > 0.5:
-            raise AssertionError(f"Smoke test positive control out of expected range: qcov={qcov}, evalue={ev}")
+    elif target_cfg.target_id == "stm1":
+        # Verify Saccharomyces cerevisiae STM1 (NP_013251.1, GeneID 850843) self-hit in full_dedup & seg_dedup
+        for key in ("full_dedup", "seg_dedup"):
+            yeast_rows = [
+                r
+                for r in loaded[key]
+                if r["accession"] == "NP_013251.1" or (int(r["species_taxid"]) == 4932 and r["gene_id"] == "850843")
+            ]
+            if not yeast_rows:
+                raise AssertionError(f"S. cerevisiae STM1 self-hit (NP_013251.1 / GeneID 850843) missing from {key}")
+            self_hit = yeast_rows[0]
+            if float(self_hit["query_cover_pct"]) < 90.0 or float(self_hit["pct_identity"]) != 100.0:
+                raise AssertionError(f"Unexpected S. cerevisiae STM1 self-hit metrics in {key}: {self_hit}")
 
     mode_lbl = "SMOKE TEST" if is_smoke else "FULL EUKARYOTA"
-    print(f"[VERIFY PASSED - {mode_lbl}]", flush=True)
+    print(f"[VERIFY PASSED - {target_cfg.file_prefix} - {mode_lbl}]", flush=True)
     for key in expected_keys:
         print(f"  {key:15s}: {len(loaded[key]):6d} rows -> {out_files[key]}", flush=True)
 
-    if pos_ctrl_ok:
-        xp_row = next(r for r in acanth_dedup if r["accession"] == "XP_004342189.1")
-        print(
-            "[POSITIVE CONTROL FOUND] Acanthamoeba castellanii XP_004342189.1 | "
-            f"gene_id={xp_row['gene_id']} | phylum={xp_row['supergroup']}/{xp_row['phylum']} | "
-            f"query_cover_pct={xp_row['query_cover_pct']}% | pct_identity={xp_row['pct_identity']}% | "
-            f"bit_score={xp_row['bit_score']} | evalue={xp_row['evalue']}",
-            flush=True,
-        )
-    else:
-        print(
-            "[POSITIVE CONTROL MISSING] Acanthamoeba castellanii XP_004342189.1 not found in seg_raw/seg_dedup",
-            flush=True,
-        )
+    if target_cfg.target_id == "serbp1":
+        if pos_ctrl_ok:
+            xp_row = next(r for r in loaded["seg_dedup"] if r["accession"] == "XP_004342189.1")
+            print(
+                "[POSITIVE CONTROL FOUND] Acanthamoeba castellanii XP_004342189.1 | "
+                f"gene_id={xp_row['gene_id']} | phylum={xp_row['supergroup']}/{xp_row['phylum']} | "
+                f"query_cover_pct={xp_row['query_cover_pct']}% | pct_identity={xp_row['pct_identity']}% | "
+                f"bit_score={xp_row['bit_score']} | evalue={xp_row['evalue']}",
+                flush=True,
+            )
+        else:
+            print(
+                "[POSITIVE CONTROL MISSING] Acanthamoeba castellanii XP_004342189.1 not found in seg_raw/seg_dedup",
+                flush=True,
+            )
+    elif target_cfg.target_id == "stm1":
+        for key in ("full_dedup", "seg_dedup"):
+            self_hit = next(r for r in loaded[key] if r["accession"] == "NP_013251.1")
+            print(
+                f"[SELF-HIT {key}] {self_hit['species_name']} {self_hit['accession']} "
+                f"(GeneID:{self_hit['gene_id']}, {self_hit['gene_symbol']}) | "
+                f"qcov={self_hit['query_cover_pct']}% | pid={self_hit['pct_identity']}% | "
+                f"bit={self_hit['bit_score']} | evalue={self_hit['evalue']}",
+                flush=True,
+            )
 
     if not is_smoke:
+        sp_col = f"{target_cfg.seg_summary_prefix}_unique_species"
         print(f"  Phyla ({len(loaded['phylum_summary'])} total) by union_unique_species:", flush=True)
         for r in loaded["phylum_summary"]:
             print(
                 f"    {r['kingdom']:30s} | {r['phylum']:34s} | union_sp={r['union_unique_species']:>4s} "
-                f"| full_sp={r['full_unique_species']:>4s} | seg_sp={r['seg180_225_unique_species']:>4s}",
+                f"| full_sp={r['full_unique_species']:>4s} | seg_sp={r[sp_col]:>4s}",
                 flush=True,
             )
 
@@ -144,12 +175,18 @@ def verify_outputs(out_files: dict[str, Path], taxonomy: TaxonomyDB, is_smoke: b
 def main() -> None:
     force_ipv4()
     parser = argparse.ArgumentParser(
-        description="SERBP1_human Eukaryota RefSeq Protein BLAST Pipeline"
+        description="SERBP1 / STM1 Eukaryota RefSeq Protein BLAST Pipeline"
+    )
+    parser.add_argument(
+        "--target",
+        choices=["serbp1", "stm1"],
+        default="serbp1",
+        help="Target query sequence: serbp1 (SERBP1_HUMAN Isoform 2) or stm1 (STM1_YEAST P39015).",
     )
     parser.add_argument(
         "--smoke-test",
         action="store_true",
-        help="Run fast Homo sapiens + Acanthamoeba castellanii smoke test instead of full Eukaryota.",
+        help="Run fast smoke test against target positive control(s) instead of full Eukaryota.",
     )
     parser.add_argument(
         "--export-only",
@@ -195,23 +232,29 @@ def main() -> None:
 
     cache_dir: Path = args.cache_dir
     cache_dir.mkdir(parents=True, exist_ok=True)
-
-    queries = prepare_queries(cache_dir)
+    target_cfg = get_target_config(args.target)
+    queries = prepare_queries(cache_dir, target=args.target)
 
     if args.smoke_test:
         taxonomy = TaxonomyDB(cache_dir)
         runner = LocalRefSeqBlastRunner(cache_dir)
-        out_dir = args.out_dir or (cache_dir / "smoke_results")
-        smoke_tsvs = runner.run_smoke_test(queries, force=args.force)
+        out_dir = args.out_dir or (cache_dir / f"smoke_results_{args.target}")
+        smoke_tsvs = runner.run_smoke_test(queries, target=args.target, force=args.force)
         tsv_by_query = {qn: [p] for qn, p in smoke_tsvs.items()}
         out_files = enrich_and_export_all(
-            queries, tsv_by_query, cache_dir, out_dir, taxonomy, evalue_scale=1.0
+            queries,
+            tsv_by_query,
+            cache_dir,
+            out_dir,
+            taxonomy,
+            evalue_scale=1.0,
+            target_cfg=target_cfg,
         )
-        verify_outputs(out_files, taxonomy, is_smoke=True)
+        verify_outputs(out_files, taxonomy, is_smoke=True, target_cfg=target_cfg)
     else:
-        out_dir = args.out_dir or (DEFAULT_REPO_DIR / "results" / "serbp1_human")
+        out_dir = args.out_dir or (DEFAULT_REPO_DIR / "results" / target_cfg.results_subdir)
         if args.export_only:
-            tsv_dir = cache_dir / "tsv"
+            tsv_dir = cache_dir / target_cfg.tsv_subdir
             tsv_by_query = {
                 qn: [tsv_dir / f"{qn}__{div}.tsv" for div in EUKARYOTA_DIVISIONS]
                 for qn in queries
@@ -223,23 +266,33 @@ def main() -> None:
                 divisions=args.divisions,
                 chunk_indices=set(args.chunks) if args.chunks is not None else None,
                 force=args.force,
+                tsv_subdir=target_cfg.tsv_subdir,
             )
             if args.blast_only:
                 print("[BLAST ONLY DONE]", flush=True)
                 return
 
-        exact_residues, prelim_dbsize, exact_seqs = compute_exact_eukaryota_dbsize(cache_dir)
+        exact_residues, prelim_dbsize, exact_seqs = compute_exact_eukaryota_dbsize(
+            cache_dir, tsv_subdir=target_cfg.tsv_subdir
+        )
         evalue_scale = exact_residues / prelim_dbsize
         print(
-            f"[EUKARYOTA DBSIZE] exact_sequences={exact_seqs:,}, exact_residues={exact_residues:,}, "
-            f"prelim_dbsize={prelim_dbsize:,}, evalue_scale={evalue_scale:.6f}",
+            f"[EUKARYOTA DBSIZE:{target_cfg.target_id}] exact_sequences={exact_seqs:,}, "
+            f"exact_residues={exact_residues:,}, prelim_dbsize={prelim_dbsize:,}, "
+            f"evalue_scale={evalue_scale:.6f}",
             flush=True,
         )
         taxonomy = TaxonomyDB(cache_dir)
         out_files = enrich_and_export_all(
-            queries, tsv_by_query, cache_dir, out_dir, taxonomy, evalue_scale=evalue_scale
+            queries,
+            tsv_by_query,
+            cache_dir,
+            out_dir,
+            taxonomy,
+            evalue_scale=evalue_scale,
+            target_cfg=target_cfg,
         )
-        verify_outputs(out_files, taxonomy, is_smoke=False)
+        verify_outputs(out_files, taxonomy, is_smoke=False, target_cfg=target_cfg)
 
 
 if __name__ == "__main__":

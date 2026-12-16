@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.net_utils import force_ipv4, urlopen_ipv4
-from src.queries import QuerySpec
+from src.queries import TARGETS, QuerySpec, TargetConfig
 from src.taxonomy import TaxonomyDB
 
 force_ipv4()
@@ -58,26 +58,31 @@ DEDUP_COLUMNS = RAW_COLUMNS + [
     "species_paralog_count",
 ]
 
-SUMMARY_COLUMNS = [
-    "supergroup",
-    "kingdom",
-    "phylum",
-    "full_raw_hits",
-    "full_unique_genes",
-    "full_unique_species",
-    "full_best_evalue",
-    "full_max_bit_score",
-    "full_median_query_cover_pct",
-    "seg180_225_raw_hits",
-    "seg180_225_unique_genes",
-    "seg180_225_unique_species",
-    "seg180_225_best_evalue",
-    "seg180_225_max_bit_score",
-    "seg180_225_median_query_cover_pct",
-    "union_unique_genes",
-    "union_unique_species",
-    "representative_hits",
-]
+
+def build_summary_columns(seg_prefix: str = "seg180_225") -> list[str]:
+    return [
+        "supergroup",
+        "kingdom",
+        "phylum",
+        "full_raw_hits",
+        "full_unique_genes",
+        "full_unique_species",
+        "full_best_evalue",
+        "full_max_bit_score",
+        "full_median_query_cover_pct",
+        f"{seg_prefix}_raw_hits",
+        f"{seg_prefix}_unique_genes",
+        f"{seg_prefix}_unique_species",
+        f"{seg_prefix}_best_evalue",
+        f"{seg_prefix}_max_bit_score",
+        f"{seg_prefix}_median_query_cover_pct",
+        "union_unique_genes",
+        "union_unique_species",
+        "representative_hits",
+    ]
+
+
+SUMMARY_COLUMNS = build_summary_columns()
 
 
 @dataclass(frozen=True)
@@ -496,6 +501,7 @@ def _build_phylum_summary(
     full_dedup: list[dict],
     seg_raw: list[dict],
     seg_dedup: list[dict],
+    seg_prefix: str = "seg180_225",
 ) -> list[dict]:
     phylum_keys: set[tuple[str, str, str]] = set()
     for r in full_raw + seg_raw:
@@ -557,12 +563,12 @@ def _build_phylum_summary(
                 "full_median_query_cover_pct": (
                     round(statistics.median(float(r["query_cover_pct"]) for r in f_dd), 2) if f_dd else ""
                 ),
-                "seg180_225_raw_hits": len(s_raw),
-                "seg180_225_unique_genes": len(s_genes),
-                "seg180_225_unique_species": len(s_species),
-                "seg180_225_best_evalue": min(float(r["evalue"]) for r in s_raw) if s_raw else "",
-                "seg180_225_max_bit_score": max(float(r["bit_score"]) for r in s_raw) if s_raw else "",
-                "seg180_225_median_query_cover_pct": (
+                f"{seg_prefix}_raw_hits": len(s_raw),
+                f"{seg_prefix}_unique_genes": len(s_genes),
+                f"{seg_prefix}_unique_species": len(s_species),
+                f"{seg_prefix}_best_evalue": min(float(r["evalue"]) for r in s_raw) if s_raw else "",
+                f"{seg_prefix}_max_bit_score": max(float(r["bit_score"]) for r in s_raw) if s_raw else "",
+                f"{seg_prefix}_median_query_cover_pct": (
                     round(statistics.median(float(r["query_cover_pct"]) for r in s_dd), 2) if s_dd else ""
                 ),
                 "union_unique_genes": len(union_genes),
@@ -589,12 +595,14 @@ def enrich_and_export_all(
     out_dir: Path,
     taxonomy: TaxonomyDB,
     evalue_scale: float = 1.0,
+    target_cfg: TargetConfig | None = None,
 ) -> dict[str, Path]:
-    full_q = queries["full_1_402"]
-    seg_q = queries["conserved_180_225"]
+    cfg = target_cfg or TARGETS["serbp1"]
+    full_q = queries[cfg.full_key]
+    seg_q = queries[cfg.seg_key]
 
-    full_hits = aggregate_tsv_hits(tsv_by_query["full_1_402"], full_q, evalue_scale=evalue_scale)
-    seg_hits = aggregate_tsv_hits(tsv_by_query["conserved_180_225"], seg_q, evalue_scale=evalue_scale)
+    full_hits = aggregate_tsv_hits(tsv_by_query[cfg.full_key], full_q, evalue_scale=evalue_scale)
+    seg_hits = aggregate_tsv_hits(tsv_by_query[cfg.seg_key], seg_q, evalue_scale=evalue_scale)
 
     all_headers: dict[str, tuple[str, str]] = {}
     for acc, h in full_hits.items():
@@ -627,24 +635,31 @@ def enrich_and_export_all(
 
     full_dedup = _deduplicate_by_gene(full_raw)
     seg_dedup = _deduplicate_by_gene(seg_raw)
-    summary_rows = _build_phylum_summary(full_raw, full_dedup, seg_raw, seg_dedup)
+    summary_cols = build_summary_columns(cfg.seg_summary_prefix)
+    summary_rows = _build_phylum_summary(
+        full_raw,
+        full_dedup,
+        seg_raw,
+        seg_dedup,
+        seg_prefix=cfg.seg_summary_prefix,
+    )
 
     out_files = {
-        "full_raw": out_dir / "SERBP1_human_full_1_402_raw.csv",
-        "full_dedup": out_dir / "SERBP1_human_full_1_402_gene_dedup.csv",
-        "seg_raw": out_dir / "SERBP1_human_conserved_180_225_raw.csv",
-        "seg_dedup": out_dir / "SERBP1_human_conserved_180_225_gene_dedup.csv",
-        "phylum_summary": out_dir / "SERBP1_human_phylum_summary.csv",
+        "full_raw": out_dir / f"{cfg.file_prefix}_{cfg.full_key}_raw.csv",
+        "full_dedup": out_dir / f"{cfg.file_prefix}_{cfg.full_key}_gene_dedup.csv",
+        "seg_raw": out_dir / f"{cfg.file_prefix}_{cfg.seg_key}_raw.csv",
+        "seg_dedup": out_dir / f"{cfg.file_prefix}_{cfg.seg_key}_gene_dedup.csv",
+        "phylum_summary": out_dir / f"{cfg.file_prefix}_phylum_summary.csv",
     }
 
     _write_csv(out_files["full_raw"], RAW_COLUMNS, full_raw)
     _write_csv(out_files["full_dedup"], DEDUP_COLUMNS, full_dedup)
     _write_csv(out_files["seg_raw"], RAW_COLUMNS, seg_raw)
     _write_csv(out_files["seg_dedup"], DEDUP_COLUMNS, seg_dedup)
-    _write_csv(out_files["phylum_summary"], SUMMARY_COLUMNS, summary_rows)
+    _write_csv(out_files["phylum_summary"], summary_cols, summary_rows)
 
     print(
-        f"[EXPORT] full_raw={len(full_raw)}, full_dedup={len(full_dedup)} | "
+        f"[EXPORT:{cfg.target_id}] full_raw={len(full_raw)}, full_dedup={len(full_dedup)} | "
         f"seg_raw={len(seg_raw)}, seg_dedup={len(seg_dedup)} | phyla={len(summary_rows)}",
         flush=True,
     )

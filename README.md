@@ -4,28 +4,21 @@ Automated pipeline for identifying **SERBP1** orthologs, homologs, and paralogs 
 
 ## Query Sequences
 
-Source reference (read-only from Google Drive): `Q8NC51-2|SERBP1_HUMAN Isoform 2.fasta` (**402 aa**).
+Source references (read-only from Google Drive `Query sequence/`):
 
-1. **Full-length (`full_1_402`, 402 aa)**
-   - Program: `blastp`
-   - Matrix: `BLOSUM62`, Gap costs: `11 1`
-   - Low-complexity filter (`-seg`): `yes` (suppresses RGG-repeat false positives)
-   - Composition-based statistics: `2`
-   - E-value threshold: `<= 1e-3`
-2. **Conserved region (`conserved_180_225`, 46 aa)**
-   - Sequence (1-based inclusive 180–225): `GRGDGFDSRGKREFDRHSGSDRSGLKHEDKRGGSGSHNWGTVKDEL`
-   - Program: `blastp`
-   - Matrix: `BLOSUM45`, Gap costs: `15 2`
-   - Word size: `2`
-   - Low-complexity filter (`-seg`): `no`
-   - Composition-based statistics: `2`
-   - E-value threshold: `<= 0.5`
+### 1. `serbp1` — `Q8NC51-2|SERBP1_HUMAN Isoform 2.fasta` (**402 aa**)
+- **Full-length (`full_1_402`, 402 aa)**: `blastp`, `BLOSUM62`, gap `11 1`, `-seg yes`, `-comp_based_stats 2`, `E <= 1e-3`
+- **Conserved region (`conserved_180_225`, 46 aa)**: `GRGDGFDSRGKREFDRHSGSDRSGLKHEDKRGGSGSHNWGTVKDEL`; `blastp`, `BLOSUM45`, gap `15 2`, `word_size=2`, `-seg no`, `-comp_based_stats 2`, `E <= 0.5`
+
+### 2. `stm1` — `P39015|STM1_YEAST.fasta` (**273 aa**)
+- **Full-length (`full_1_273`, 273 aa)**: `blastp`, `BLOSUM62`, gap `11 1`, `-seg yes`, `-comp_based_stats 2`, `E <= 1e-3`
+- **Conserved region (`conserved_70_120`, 51 aa)**: `NNRSKDVTDSATTKKSNTRRATDRHSRTGKTDTKKKVNQGWGDDKKELSAE`; `blastp`, `BLOSUM45`, gap `15 2`, `word_size=2`, `-seg no`, `-comp_based_stats 2`, `E <= 0.5`
 
 ## Overcoming the 5,000-Hit Ceiling & Eukaryota-Only Effective Search Space
 
 Instead of NCBI Web QBlast (which caps hits at 5,000 and aggressively throttles automated jobs), the pipeline streams all **8 Eukaryotic divisions** of official NCBI RefSeq Release (`mitochondrion`, `plastid`, `protozoa`, `fungi`, `plant`, `vertebrate_mammalian`, `invertebrate`, `vertebrate_other`) division-by-division, builds temporary multi-threaded local BLAST+ databases (`makeblastdb`), runs `blastp -max_target_seqs 500000` with a preliminary `-dbsize 50000000000` (and 3x generous E-value capture margin), records exact residue counts per shard via `blastdbcmd -info`, and cleans up each temporary database before moving to the next division.
 
-- Once all 8 divisions complete, HSP E-values are rescaled linearly to the **exact total Eukaryota-only RefSeq protein residue count** (`evalue_exact = evalue_prelim * (exact_euk_residues / 50000000000)`) and filtered strictly at `<= 1e-3` (full) and `<= 0.5` (`180–225`), avoiding search-space inflation from non-Eukaryotic (bacterial/archaeal) RefSeq sequences.
+- Once all 8 divisions complete, HSP E-values are rescaled linearly to the **exact total Eukaryota-only RefSeq protein residue count** (`evalue_exact = evalue_prelim * (exact_euk_residues / 50000000000)`) and filtered strictly at `<= 1e-3` (full) and `<= 0.5` (conserved region), avoiding search-space inflation from non-Eukaryotic (bacterial/archaeal) RefSeq sequences.
 - Peak temporary disk usage stays under ~18 GB.
 
 ## Isoform Collapse vs. Paralog Preservation
@@ -35,28 +28,27 @@ Instead of NCBI Web QBlast (which caps hits at 5,000 and aggressively throttles 
 
 ## Output CSV Files
 
-Generated in `results/serbp1_human/` (excluded from Git via `.gitignore`, delivered via Google Drive; no aligned sequences included):
+Generated in `results/<target>/` (excluded from Git via `.gitignore`, delivered via Google Drive; no aligned sequences included):
 
-1. `SERBP1_human_full_1_402_raw.csv`
-2. `SERBP1_human_full_1_402_gene_dedup.csv`
-3. `SERBP1_human_conserved_180_225_raw.csv`
-4. `SERBP1_human_conserved_180_225_gene_dedup.csv`
-5. `SERBP1_human_phylum_summary.csv`
+- `SERBP1_human_*` in `results/serbp1_human/` (`full_1_402`, `conserved_180_225`, `phylum_summary`)
+- `STM1_yeast_*` in `results/stm1_yeast/` (`full_1_273`, `conserved_70_120`, `phylum_summary`)
 
 Each hit table includes `accession`, `gene_id`, `gene_symbol`, `protein_title`, full taxonomic lineage (`taxid`, `species_taxid`, `species_name`, `organism_name`, `supergroup`, `kingdom`, `phylum`, `class`, `order`, `family`, `genus`), `subject_length`, union multi-HSP `query_cover_pct`, `pct_identity`, `pct_positives`, coordinates, `bit_score`, `total_bit_score`, `evalue`, and cross-query match flags (`matched_in_other_query`, `gene_matched_in_other_query`).
 
 ## Usage
 
 ```bash
-# 1. Fast Homo sapiens smoke test (verifies SERBP1 + HABP4 paralog retention & isoform collapse)
-python3 run_pipeline.py --smoke-test
+# 1. Fast smoke test (verifies SERBP1+HABP4+Acanthamoeba or yeast STM1 self-hit)
+python3 run_pipeline.py --target serbp1 --smoke-test
+python3 run_pipeline.py --target stm1 --smoke-test
 
 # 2. Full Eukaryota RefSeq Release run across all 8 divisions
-python3 run_pipeline.py
+python3 run_pipeline.py --target serbp1
+python3 run_pipeline.py --target stm1
 
 # 3. Run specific divisions or 80-file chunks (checkpointed via .done markers), then export CSVs
-python3 run_pipeline.py --blast-only --divisions vertebrate_other --chunks 0
-python3 run_pipeline.py --blast-only --divisions vertebrate_other --chunks 1 2
-python3 run_pipeline.py --export-only
+python3 run_pipeline.py --target stm1 --blast-only --divisions vertebrate_other --chunks 0
+python3 run_pipeline.py --target stm1 --blast-only --divisions vertebrate_other --chunks 1 2
+python3 run_pipeline.py --target stm1 --export-only
 ```
 

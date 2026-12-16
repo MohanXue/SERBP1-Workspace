@@ -50,9 +50,12 @@ def get_blastdb_stats(db_prefix: Path) -> tuple[int, int]:
     return num_seqs, total_residues
 
 
-def compute_exact_eukaryota_dbsize(cache_dir: Path) -> tuple[int, int, int]:
+def compute_exact_eukaryota_dbsize(
+    cache_dir: Path,
+    tsv_subdir: str = "tsv",
+) -> tuple[int, int, int]:
     """Sum exact Eukaryota sequence/residue totals across all 8 divisions and verify prelim_dbsize."""
-    tsv_dir = cache_dir / "tsv"
+    tsv_dir = cache_dir / tsv_subdir
     exact_residues = 0
     exact_sequences = 0
     prelim_dbsizes: set[int] = set()
@@ -78,13 +81,15 @@ def compute_exact_eukaryota_dbsize(cache_dir: Path) -> tuple[int, int, int]:
 
     prelim_dbsize = next(iter(prelim_dbsizes))
     summary = {
+        "tsv_subdir": tsv_subdir,
         "exact_sequences": exact_sequences,
         "exact_residues": exact_residues,
         "prelim_dbsize": prelim_dbsize,
         "evalue_scale": exact_residues / prelim_dbsize,
         "per_division": per_division,
     }
-    out_path = cache_dir / "eukaryota_dbsize.json"
+    dbsize_filename = "eukaryota_dbsize.json" if tsv_subdir == "tsv" else f"eukaryota_dbsize_{tsv_subdir}.json"
+    out_path = cache_dir / dbsize_filename
     out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return exact_residues, prelim_dbsize, exact_sequences
 
@@ -198,33 +203,48 @@ class LocalRefSeqBlastRunner:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.prelim_dbsize = PRELIM_EUK_DBSIZE
 
-    def run_smoke_test(self, queries: dict[str, QuerySpec], force: bool = False) -> dict[str, Path]:
-        """Build a mini local BLAST DB of Homo sapiens SERBP1/HABP4 and Acanthamoeba castellanii XP_004342189.1."""
+    def run_smoke_test(
+        self,
+        queries: dict[str, QuerySpec],
+        target: str = "serbp1",
+        force: bool = False,
+    ) -> dict[str, Path]:
+        """Build a mini local BLAST DB of positive controls and BLAST against it."""
         smoke_dir = self.cache_dir / "smoke_work"
         smoke_tsv_dir = self.cache_dir / "smoke_tsv"
         smoke_dir.mkdir(parents=True, exist_ok=True)
         smoke_tsv_dir.mkdir(parents=True, exist_ok=True)
 
-        faa_path = smoke_dir / "smoke_controls.faa"
+        if target == "stm1":
+            faa_path = smoke_dir / "smoke_stm1.faa"
+            db_prefix = smoke_dir / "stm1_db"
+            uids = ["NP_013251.1", "NP_001018078.1"]
+        else:
+            faa_path = smoke_dir / "smoke_controls.faa"
+            db_prefix = smoke_dir / "human_db"
+            uids = []
+
         if force or not faa_path.exists() or faa_path.stat().st_size == 0:
-            term = '(GeneID:26135[UID] OR GeneID:22927[UID] OR "SERBP1"[Gene] OR "HABP4"[Gene]) AND txid9606[Organism] AND srcdb_refseq[PROP]'
-            esearch_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?" + urllib.parse.urlencode(
-                {"db": "protein", "term": term, "retmax": "200", "retmode": "json"}
-            )
-            payload = json.loads(urlopen_ipv4(esearch_url, timeout=30).decode("utf-8"))
-            uids = list(payload.get("esearchresult", {}).get("idlist", []))
-            if not uids:
-                uids = [
-                    "NP_001018077.1",
-                    "NP_001018078.1",
-                    "NP_001018079.1",
-                    "NP_056455.1",
-                    "NP_055097.2",
-                    "XP_011539711.1",
-                ]
-            if "XP_004342189.1" not in uids:
-                uids.append("XP_004342189.1")
-            time.sleep(0.45)
+            if target != "stm1":
+                term = '(GeneID:26135[UID] OR GeneID:22927[UID] OR "SERBP1"[Gene] OR "HABP4"[Gene]) AND txid9606[Organism] AND srcdb_refseq[PROP]'
+                esearch_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?" + urllib.parse.urlencode(
+                    {"db": "protein", "term": term, "retmax": "200", "retmode": "json"}
+                )
+                payload = json.loads(urlopen_ipv4(esearch_url, timeout=30).decode("utf-8"))
+                uids = list(payload.get("esearchresult", {}).get("idlist", []))
+                if not uids:
+                    uids = [
+                        "NP_001018077.1",
+                        "NP_001018078.1",
+                        "NP_001018079.1",
+                        "NP_056455.1",
+                        "NP_055097.2",
+                        "XP_011539711.1",
+                    ]
+                if "XP_004342189.1" not in uids:
+                    uids.append("XP_004342189.1")
+                time.sleep(0.45)
+
             post_data = urllib.parse.urlencode(
                 {
                     "db": "protein",
@@ -240,7 +260,6 @@ class LocalRefSeqBlastRunner:
             fasta_bytes = urlopen_ipv4(req, timeout=60)
             faa_path.write_bytes(fasta_bytes)
 
-        db_prefix = smoke_dir / "human_db"
         subprocess.run(
             [
                 "makeblastdb",
@@ -249,7 +268,7 @@ class LocalRefSeqBlastRunner:
                 "-dbtype",
                 "prot",
                 "-title",
-                "smoke_controls",
+                f"smoke_{target}",
                 "-out",
                 str(db_prefix),
             ],
@@ -279,9 +298,10 @@ class LocalRefSeqBlastRunner:
         divisions: list[str] | None = None,
         chunk_indices: set[int] | None = None,
         force: bool = False,
+        tsv_subdir: str = "tsv",
     ) -> dict[str, list[Path]]:
         divs = divisions or EUKARYOTA_DIVISIONS
-        tsv_dir = self.cache_dir / "tsv"
+        tsv_dir = self.cache_dir / tsv_subdir
         chunks_dir = tsv_dir / "chunks"
         tsv_dir.mkdir(parents=True, exist_ok=True)
         chunks_dir.mkdir(parents=True, exist_ok=True)
